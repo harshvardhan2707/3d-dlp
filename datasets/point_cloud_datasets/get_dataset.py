@@ -27,6 +27,7 @@ def get_point_cloud_dataset(
     force_rebuild: bool = False,
     max_items: Optional[int] = None,     # max items to read from cache (None = no limit)
     device=None,
+    require_occupancy: bool = False,
     # --- kmeans caching ---
     precompute_kmeans: bool = False,         # enable per-item kmeans caching (mimicgen)
     kmeans_cache_dir: Optional[str] = None,  # flat-index kmeans cache (non-mimicgen)
@@ -137,6 +138,7 @@ def get_point_cloud_dataset(
         # root should point to the directory containing voxel_cache/
         # table_types can be specified via 'tasks' parameter
         return RealWorldVoxelDataset(
+            require_occupancy=require_occupancy,
             root=root,
             table_types=tasks,  # reuse 'tasks' param for table types
             split=mode,

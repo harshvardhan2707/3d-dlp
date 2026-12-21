@@ -248,7 +248,9 @@ def train_dlp_voxel_accelerate(config_path='./configs/shapes.json'):
     beta_kl = config['beta_kl']
     beta_rec = config['beta_rec']
     beta_obj = config.get('beta_obj', 0.0)
-    lambda_color = config['lambda_color']
+    paper = frozenset(config.get("rgb_paper_components", ()))
+    if "reconstruction" in paper and config.get("lambda_color", 500) != 500:
+        raise ValueError("Equation 17 requires lambda_color=500")
     kl_balance = config['kl_balance']
 
     # priors
@@ -296,7 +298,10 @@ def train_dlp_voxel_accelerate(config_path='./configs/shapes.json'):
     precompute_kmeans = config.get("precompute_kmeans", False)
     # Flat-index fallback for non-mimicgen datasets (VoxelizedDataset, RealWorldVoxelDataset)
     kmeans_cache_base = config.get("kmeans_cache_dir", None)
-    if kmeans_cache_base is None and voxel_root is not None and not precompute_kmeans:
+    if "proposals" in paper:
+        if precompute_kmeans or kmeans_cache_base:
+            raise ValueError("Paper proposals are computed online. Disable the legacy K-means cache.")
+    elif kmeans_cache_base is None and voxel_root is not None and not precompute_kmeans:
         kmeans_cache_base = os.path.join(voxel_root, "kmeans_cache")
     kmeans_train_dir = os.path.join(kmeans_cache_base, "train") if kmeans_cache_base else None
     kmeans_val_dir = os.path.join(kmeans_cache_base, "val") if kmeans_cache_base else None
@@ -312,6 +317,7 @@ def train_dlp_voxel_accelerate(config_path='./configs/shapes.json'):
         max_demos=max_demos,
         cache_suffix=cache_suffix,
         task_cache_suffixes=task_cache_suffixes,
+        require_occupancy=bool(paper & {"reconstruction", "proposals"}),
         precompute_kmeans=precompute_kmeans,
         kmeans_cache_dir=kmeans_train_dir,
     )
@@ -331,6 +337,7 @@ def train_dlp_voxel_accelerate(config_path='./configs/shapes.json'):
         max_demos=max_demos,
         cache_suffix=cache_suffix,
         task_cache_suffixes=task_cache_suffixes,
+        require_occupancy=bool(paper & {"reconstruction", "proposals"}),
         precompute_kmeans=precompute_kmeans,
         kmeans_cache_dir=kmeans_val_dir,
     )
@@ -390,6 +397,7 @@ def train_dlp_voxel_accelerate(config_path='./configs/shapes.json'):
         depth_feature_dim=depth_feature_dim,
         split_loss=split_loss,
         depth_loss_ratio=depth_loss_ratio,
+        rgb_paper_components=paper,
         # Prior mode configuration
     )
 
@@ -533,6 +541,7 @@ def train_dlp_voxel_accelerate(config_path='./configs/shapes.json'):
                                  recon_loss_type=recon_loss_type,
                                  recon_loss_func=recon_loss_func,
                                  beta_obj=beta_obj,
+                                 gt_occ_mask=batch.get("fg_mask") if paper else None,
                                  meta=meta)
             loss = model_output['loss_dict']['loss']
             cuda_sync()

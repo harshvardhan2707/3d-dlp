@@ -123,7 +123,8 @@ class VoxelGridXYZ:
                 accumulate=True
             )
 
-            self.grid = torch.where(acc > 0, self.grid / acc, self.grid)
+            self.occupancy = acc[0] > 0
+            self.grid = torch.where(self.occupancy, self.grid / acc, self.grid)
 
         self.mode = mode
 

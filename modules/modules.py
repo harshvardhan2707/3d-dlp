@@ -13,6 +13,10 @@ from utils.util_func import reparameterize, spatial_transform, create_masks_fast
 # modules
 from modules.vision_modules import Encoder, Decoder
 
+
+def _is_conv3d(module):
+    return isinstance(module, nn.Conv3d) or getattr(module, '_dlp_conv3d', False)
+
 """
 Basic Modules
 """
@@ -128,6 +132,8 @@ class FeatureKMeansRGB(nn.Module):
         self.sample_m = int(sample_m)
         self.iters = int(iters)
         self.tol = float(tol)
+        self.paper_prior = False
+        self.clustering = "kmeans"
         self.ridge = float(ridge)
 
         self.SRGB_A = 0.055
@@ -250,7 +256,7 @@ class FeatureKMeansRGB(nn.Module):
         return C, A
 
     @torch.no_grad()
-    def forward(self, x, centers_init_global=None):
+    def forward(self, x, centers_init_global=None, occupancy=None):
         """
         x:     [B,C,D,H,W] (expects RGB in x[:,:3], range [0,1] or [-1,1] OK)
         centers_init_global: [Npatch,3] in [-1,1] (optional, for compatibility)
@@ -297,6 +303,13 @@ class FeatureKMeansRGB(nn.Module):
 
         # ---- Batched topk + feature extraction ----
         sal_flat = sal.reshape(B, -1)  # [B, DHW]
+        if self.paper_prior:
+            if occupancy is None:
+                occupancy = RGB.ne(0).any(dim=1)  # RGB-only inference
+            if occupancy.shape not in ((B, D, H, W), (B, 1, D, H, W)):
+                raise ValueError("Expected occupancy [B,D,H,W] or [B,1,D,H,W]")
+            occupied = occupancy.to(device=device, dtype=torch.bool).reshape(B, -1)
+            sal_flat = sal_flat.masked_fill(~occupied, -torch.inf)
         k_keep = min(self.keep_top, sal_flat.shape[1])
         top_vals, top_idx = torch.topk(sal_flat, k=k_keep, largest=True, sorted=False)  # [B, k_keep]
         wts = top_vals.clamp_min(0)  # [B, k_keep]
@@ -306,20 +319,34 @@ class FeatureKMeansRGB(nn.Module):
         top_idx_exp = top_idx.unsqueeze(1).expand(-1, Cf, -1)  # [B, Cf, k_keep]
         X_all = torch.gather(feat_flat, 2, top_idx_exp).permute(0, 2, 1)  # [B, k_keep, Cf]
 
-        # Per-sample whitening (batched)
-        mu_w = X_all.mean(dim=1, keepdim=True)  # [B, 1, Cf]
-        sd_w = X_all.std(dim=1, keepdim=True).clamp_min(1e-6)  # [B, 1, Cf]
-        X_all = (X_all - mu_w) / sd_w  # [B, k_keep, Cf]
-
-        # Batched importance subsampling
-        m = min(self.sample_m, k_keep)
-        probs = (wts + 1e-9) / (wts.sum(dim=1, keepdim=True) + 1e-9)  # [B, k_keep]
+        if self.paper_prior:
+            # Appendix A.3.1 standardizes over the entire observed surface.
+            mask = occupied.unsqueeze(1)
+            count = mask.sum(-1, keepdim=True).clamp_min(1)
+            mean = (feat_flat * mask).sum(-1, keepdim=True) / count
+            var = ((feat_flat - mean).square() * mask).sum(-1, keepdim=True) / count
+            X_all = (X_all - mean.transpose(1, 2)) / (var.sqrt().transpose(1, 2) + 1e-9)
+            # Uniform on observed points if the whole scene is black.
+            wts = torch.where(wts.sum(1, keepdim=True) > 0, wts, top_vals.isfinite().to(dtype))
+            probs = torch.where(wts.sum(1, keepdim=True) > 0, wts, torch.ones_like(wts))
+            m = self.sample_m
+        else:
+            mu_w = X_all.mean(dim=1, keepdim=True)
+            sd_w = X_all.std(dim=1, keepdim=True).clamp_min(1e-6)
+            X_all = (X_all - mu_w) / sd_w
+            m = min(self.sample_m, k_keep)
+            probs = (wts + 1e-9) / (wts.sum(dim=1, keepdim=True) + 1e-9)
         sel = torch.multinomial(probs, num_samples=m, replacement=True)  # [B, m]
         sel_exp = sel.unsqueeze(2).expand(-1, -1, Cf)  # [B, m, Cf]
         X_sub = torch.gather(X_all, 1, sel_exp)  # [B, m, Cf]
 
-        # ---- Batched KMeans ----
-        C_feat, _ = self._batched_kmeans(X_sub, K, iters=self.iters, tol=self.tol)  # [B, K, Cf]
+        if self.clustering == "emeans":
+            from modules.clustering import emeans
+            C_feat = emeans(X_sub, self._batched_kmeans_pp_init(X_sub, K), self.iters)
+        elif self.clustering == "kmeans":
+            C_feat, _ = self._batched_kmeans(X_sub, K, iters=self.iters, tol=self.tol)
+        else:
+            raise ValueError(f"Unknown proposal clustering method {self.clustering}")
 
         # Re-assign all kept voxels
         d2 = torch.cdist(X_all, C_feat).pow(2)  # [B, k_keep, K]
@@ -336,27 +363,30 @@ class FeatureKMeansRGB(nn.Module):
         N_pts = k_keep
 
         # ---- Batched cluster stats ----
-        # d2 to assigned center
-        b_idx = torch.arange(B, device=device).unsqueeze(1).expand(-1, N_pts)  # [B, N_pts]
-        n_idx = torch.arange(N_pts, device=device).unsqueeze(0).expand(B, -1)  # [B, N_pts]
-        d2_to_center = d2[b_idx, n_idx, assign]  # [B, N_pts]
+        if self.paper_prior:
+            w_eff = wts
+        else:
+            # d2 to assigned center
+            b_idx = torch.arange(B, device=device).unsqueeze(1).expand(-1, N_pts)  # [B, N_pts]
+            n_idx = torch.arange(N_pts, device=device).unsqueeze(0).expand(B, -1)  # [B, N_pts]
+            d2_to_center = d2[b_idx, n_idx, assign]  # [B, N_pts]
 
-        # Per-cluster tau (median of sqrt(d2)) — batched via sort
-        sqrt_d2 = d2_to_center.sqrt()  # [B, N_pts]
-        sort_key = assign.float() * (sqrt_d2.max(dim=1, keepdim=True).values + 1) + sqrt_d2
-        order = sort_key.argsort(dim=1)
-        sorted_sqrt_d2 = torch.gather(sqrt_d2, 1, order)  # [B, N_pts]
+            # Per-cluster tau (median of sqrt(d2)) — batched via sort
+            sqrt_d2 = d2_to_center.sqrt()  # [B, N_pts]
+            sort_key = assign.float() * (sqrt_d2.max(dim=1, keepdim=True).values + 1) + sqrt_d2
+            order = sort_key.argsort(dim=1)
+            sorted_sqrt_d2 = torch.gather(sqrt_d2, 1, order)  # [B, N_pts]
 
-        counts = torch.zeros(B, K, device=device, dtype=torch.long)
-        counts.scatter_add_(1, assign, torch.ones(B, N_pts, device=device, dtype=torch.long))
-        offsets = torch.zeros(B, K, device=device, dtype=torch.long)
-        offsets[:, 1:] = counts[:, :-1].cumsum(dim=1)
-        median_idx = (offsets + counts // 2).clamp(max=N_pts - 1)  # [B, K]
-        tau_per_k = torch.gather(sorted_sqrt_d2, 1, median_idx).clamp_min(1e-9)  # [B, K]
+            counts = torch.zeros(B, K, device=device, dtype=torch.long)
+            counts.scatter_add_(1, assign, torch.ones(B, N_pts, device=device, dtype=torch.long))
+            offsets = torch.zeros(B, K, device=device, dtype=torch.long)
+            offsets[:, 1:] = counts[:, :-1].cumsum(dim=1)
+            median_idx = (offsets + counts // 2).clamp(max=N_pts - 1)  # [B, K]
+            tau_per_k = torch.gather(sorted_sqrt_d2, 1, median_idx).clamp_min(1e-9)  # [B, K]
 
-        tau_pt = torch.gather(tau_per_k, 1, assign)  # [B, N_pts]
-        w_soft = torch.exp(-d2_to_center / (tau_pt * tau_pt))
-        w_eff = (wts ** 1.5) * w_soft  # [B, N_pts]
+            tau_pt = torch.gather(tau_per_k, 1, assign)  # [B, N_pts]
+            w_soft = torch.exp(-d2_to_center / (tau_pt * tau_pt))
+            w_eff = (wts ** 1.5) * w_soft  # [B, N_pts]
 
         # Weighted mean (centers)
         Wsum = torch.zeros(B, K, device=device, dtype=dtype)
@@ -395,12 +425,15 @@ class FeatureKMeansRGB(nn.Module):
         # Fix empty clusters
         empty = (Wsum < 1e-12)  # [B, K]
         if empty.any():
-            global_mean = pts_xyz.mean(dim=1, keepdim=True).expand(-1, K, -1)  # [B, K, 3]
+            if self.paper_prior:
+                global_mean = w_pts.sum(1, keepdim=True) / w_eff.sum(1).clamp_min(1e-12)[:, None, None]
+            else:
+                global_mean = pts_xyz.mean(dim=1, keepdim=True).expand(-1, K, -1)
             mu = torch.where(empty.unsqueeze(2), global_mean, mu)
             cov_mat = torch.where(empty.view(B, K, 1, 1), eye3 * self.ridge, cov_mat)
 
         meta = {
-            "mode": f"kmeans_rgb_feat[{self.feat_mode}{'+xyz' if self.append_xyz else ''}]",
+            "mode": f"{self.clustering}_rgb_feat[{self.feat_mode}{'+xyz' if self.append_xyz else ''}]",
             "saliency": self.saliency,
             "K": K, "kept": self.keep_top, "sampled": self.sample_m, "iters": self.iters,
             "cluster_mass": Wsum,       # [B,K]
@@ -3142,7 +3175,7 @@ class BgEncoder(nn.Module):
     # ---------- inits ----------
     def init_weights(self):
         for m in self.modules():
-            if isinstance(m, nn.Conv3d):
+            if _is_conv3d(m):
                 if self.init_conv_layers:
                     nn.init.normal_(m.weight, 0, self.init_conv_bg_std)
                 if self.init_zero_bias and m.bias is not None:
@@ -3164,11 +3197,7 @@ class BgEncoder(nn.Module):
         return nn.Sequential(nn.Linear(in_dim, hidden_dim), activation_f(), nn.Linear(hidden_dim, out_dim))
 
     def get_cnn_shape_3d(self):
-        dummy = torch.rand(1, self.cdim, self.image_size, self.image_size, self.image_size)
-        out = self.bg_cnn_enc(dummy)
-        if isinstance(out, tuple):
-            out = out[1]
-        return out.shape[1:]  # (C_out, D_out, H_out, W_out)
+        return self.bg_cnn_enc.conv_output_size
 
     # ---------- forward pieces ----------
     def encode_bg_features(self, x, masks=None, timesteps=None):
@@ -3321,7 +3350,7 @@ class ParticleAttributeEncoder(nn.Module):
     def init_weights(self):
         # ---- generic inits ----
         for m in self.modules():
-            if isinstance(m, nn.Conv3d):
+            if _is_conv3d(m):
                 if self.init_conv_layers:
                     nn.init.normal_(m.weight, 0.0, self.init_conv_fg_std)
                 if self.init_zero_bias and (m.bias is not None):
@@ -3547,18 +3576,11 @@ class ParticleFeaturesEncoder(nn.Module):
                      f'projection: {self.projection_mode}')
 
     def get_cnn_shape(self):
-        # build dummy on same device/dtype as module
-        p = next(self.parameters(), None)
-        dev = p.device if p is not None else torch.device('cpu')
-        dt  = p.dtype  if p is not None else torch.float32
-        dummy = torch.zeros(1, self.ch, self.crop_size, self.crop_size, self.crop_size, device=dev, dtype=dt)
-        out = self.cnn(dummy)
-        if isinstance(out, tuple): out = out[1]
-        return out.shape[1:]  # [C, fD, fH, fW]
+        return self.cnn.conv_output_size
     
     def init_weights(self):
         for m in self.modules():
-            if isinstance(m, nn.Conv3d):
+            if _is_conv3d(m):
                 if self.init_conv_layers:
                     nn.init.normal_(m.weight, 0.0, self.init_conv_fg_std)
                 if self.init_zero_bias and m.bias is not None:
@@ -3758,7 +3780,7 @@ class DLPPrior(nn.Module):
     # ---------- init helpers ----------
     def init_weights(self):
         for m in self.modules():
-            if isinstance(m, nn.Conv3d):
+            if _is_conv3d(m):
                 if self.init_conv_layers:
                     nn.init.normal_(m.weight, 0.0, self.init_conv_fg_std)
                 if self.init_zero_bias and m.bias is not None:
@@ -4173,7 +4195,7 @@ class ParticleInteractionEncoder(nn.Module):
     def init_weights(self):
         # initialization
         for m in self.modules():
-            if isinstance(m, nn.Conv3d):
+            if _is_conv3d(m):
                 if self.init_conv_layers:
                     nn.init.normal_(m.weight, 0, self.init_conv_fg_std)
                 if self.init_zero_bias and m.bias is not None:
@@ -4196,22 +4218,7 @@ class ParticleInteractionEncoder(nn.Module):
             return mlp
 
     def get_cnn_shape(self):
-
-        # Heuristic: check whether the ctx encoder is 3D
-        is_3d = any(isinstance(m, nn.Conv3d) for m in self.ctx_cnn_enc.modules())
-
-        if is_3d:
-            # 3D conv path: B,C,D,H,W
-            depth = getattr(self, "image_depth", self.image_size)  # fallback if you don't set image_depth
-            dummy_input = torch.rand(1, self.cdim, depth, self.image_size, self.image_size)
-        else:
-            # 2D conv path: B,C,H,W
-            dummy_input = torch.rand(1, self.cdim, self.image_size, self.image_size)
-
-        out = self.ctx_cnn_enc(dummy_input)
-        if isinstance(out, tuple):
-            out = out[1]
-        return out.shape[1:]
+        return self.ctx_cnn_enc.conv_output_size
 
 
     def encode_ctx_features(self, x, masks=None):
@@ -6142,6 +6149,7 @@ class DLPDecoder(nn.Module):
                  
                  separate_depth_features=False,  # separate depth features when using RGBD input
                  depth_feature_dim=4,  # depth feature dimension (if separate_depth_features)
+                 paper_compositing=False,
                  ):
         """
         DLP Decoder Module
@@ -6197,6 +6205,7 @@ class DLPDecoder(nn.Module):
               rendering of particles
         """
         super(DLPDecoder, self).__init__()
+        self.paper_compositing = paper_compositing
         self.occupancy_mode  = (cdim ==1)
         self.occupancy_prior = 0.05
         self.alpha_prior = 0.05  
@@ -6299,7 +6308,8 @@ class DLPDecoder(nn.Module):
                         mod.bias[0].fill_(logit_p0)
                     break
 
-    def translate_patches(self, kp_batch, patches_batch, scale=None, translation=None, scale_normalized=False):
+    def translate_patches(self, kp_batch, patches_batch, scale=None, translation=None,
+                          scale_normalized=False, padding_mode='border'):
         """
         3D version.
         kp_batch:      [B, N, 3] in [-1, 1]
@@ -6325,7 +6335,7 @@ class DLPDecoder(nn.Module):
 
         # uses your 3D spatial_transform (already upgraded earlier)
         trans = spatial_transform(
-            patches_batch, z_pos, z_scale, out_dims, inverse=True, padding_mode='border'
+            patches_batch, z_pos, z_scale, out_dims, inverse=True, padding_mode=padding_mode
         )
         return trans.view(B, N, Cpatch, H, W, L)
 
@@ -6377,6 +6387,12 @@ class DLPDecoder(nn.Module):
         """
         patches = self.particle_dec(z_features, context=z_ctx)        # [B*N, C, ps, ps, ps]
         patches = patches.view(-1, z_kp.shape[1], *patches.shape[1:]) # [B, N, C, ps, ps, ps]
+        if self.paper_compositing:
+            # Transform bounded RGBA patches with zero opacity outside their support.
+            patches = patches.sigmoid()
+            placed = self.translate_patches(z_kp, patches, z_scale, translation, padding_mode='zeros')
+            return patches, placed[:, :, :1], placed[:, :, 1:4], None
+
         patches_t = self.translate_patches(z_kp, patches, z_scale, translation)  # [B,N,C,D,H,W]
 
 
@@ -6399,6 +6415,11 @@ class DLPDecoder(nn.Module):
         if obj_on.dim() == 3: obj_on = obj_on.squeeze(-1)      # [B,N]
         gate = obj_on[:, :, None, None, None, None]            # [B,N,1,1,1,1]
         a = torch.clamp(a_obj * gate, 0.0, 1.0)                # gate off disabled objects
+        if self.paper_compositing:
+            eps = 1e-9
+            # Small denominators, including uncovered voxels, require float32 under AMP.
+            if a.dtype == torch.float16:
+                a = a.float()
         # per-voxel mixture weights from alpha only (no ordering)
         w = a / (a.sum(dim=1, keepdim=True) + eps)             # [B,N,1,D,H,W]
         rgb_comp = (w * rgb_obj).sum(dim=1)                    # [B,3,D,H,W]
@@ -6514,7 +6535,8 @@ class DLPDecoder(nn.Module):
 
 
         if C_bg >= 3:
-            rec_rgb = bg_mask * bg_rec[:, :3, ...] + dec_objects_trans
+            foreground = (1 - bg_mask) * dec_objects_trans if self.paper_compositing else dec_objects_trans
+            rec_rgb = bg_mask * bg_rec[:, :3, ...] + foreground
         else:
             rec_rgb = dec_objects_trans
         rec_depth = None

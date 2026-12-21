@@ -277,8 +277,13 @@ def find_background_labels(pc: PointCloud, labels: np.ndarray, table_label: int)
 
 
 def process_scene(scene_num: int, data_dir: Path, output_dir: Path,
-                  num_augmentations: int, verbose: bool = True) -> bool:
+                  num_augmentations: int, verbose: bool = True,
+                  object_scale_range=None) -> bool:
     """Process a single scene and generate augmentations."""
+    if object_scale_range is not None:
+        low, high = object_scale_range
+        if not 0 < low <= high < np.inf:
+            raise ValueError("Object scales must be finite, positive and ordered")
     try:
         ply_path = data_dir / f"{scene_num:02d}.ply"
         label_path = data_dir / f"{scene_num:02d}.label"
@@ -355,7 +360,13 @@ def process_scene(scene_num: int, data_dir: Path, output_dir: Path,
             margin = 0.05
 
             for obj in objects:
-                obj_uv = plane.project_to_uv(obj.xyz)
+                candidate = obj
+                if object_scale_range is not None:
+                    scale = low if low == high else np.random.uniform(low, high)
+                    if scale != 1:
+                        center = obj.xyz.mean(axis=0)
+                        candidate = PointCloud(center + scale * (obj.xyz - center), obj.rgb)
+                obj_uv = plane.project_to_uv(candidate.xyz)
                 obj_uv_size = obj_uv.max(axis=0) - obj_uv.min(axis=0)
 
                 valid_min = uv_min + margin + obj_uv_size / 2
@@ -371,7 +382,7 @@ def process_scene(scene_num: int, data_dir: Path, output_dir: Path,
                         np.random.uniform(valid_min[1], valid_max[1])
                     ], dtype=np.float32)
 
-                    moved = move_object_on_plane(obj, plane, target_uv)
+                    moved = move_object_on_plane(candidate, plane, target_uv)
 
                     if not any(check_collision(moved, p) for p in placed_objects):
                         placed_objects.append(moved)
@@ -414,6 +425,8 @@ def main():
                         help='Number of augmented scenes per input scene')
     parser.add_argument('--seed', type=int, default=None,
                         help='Random seed for reproducibility')
+    parser.add_argument('--object-scale-range', type=float, nargs=2, metavar=('MIN', 'MAX'),
+                        help='Uniform isotropic scaling before placement (default: no scaling)')
     parser.add_argument('--quiet', '-q', action='store_true',
                         help='Less verbose output')
 
@@ -443,7 +456,8 @@ def main():
     success = 0
     for scene_num in tqdm(scenes, desc="Processing scenes"):
         if process_scene(scene_num, args.data_dir, args.output_dir,
-                         args.num_augmentations, verbose=not args.quiet):
+                         args.num_augmentations, verbose=not args.quiet,
+                         object_scale_range=args.object_scale_range):
             success += 1
 
     print(f"Done! {success}/{len(scenes)} scenes processed successfully")

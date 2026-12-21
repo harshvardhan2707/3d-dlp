@@ -1138,10 +1138,11 @@ def compute_occupancy_iou(gt_rgb, pred_rgb, occ_thresh=0.1):
     Returns:
         float: IoU value
     """
-    # Handle batch dimension
+    if gt_rgb.shape != pred_rgb.shape or gt_rgb.ndim not in (4, 5):
+        raise ValueError("Expected matching [C,D,H,W] or [B,C,D,H,W] tensors")
     if gt_rgb.dim() == 5:
-        gt_rgb = gt_rgb.reshape(-1, *gt_rgb.shape[2:])
-        pred_rgb = pred_rgb.reshape(-1, *pred_rgb.shape[2:])
+        return sum(compute_occupancy_iou(x, y, occ_thresh)
+                   for x, y in zip(gt_rgb, pred_rgb)) / len(gt_rgb)
 
     # Compute RGB magnitude (L2 norm across color channels)
     gt_mag = torch.sqrt((gt_rgb ** 2).sum(dim=0))  # [D, H, W] or [B, D, H, W]
@@ -1181,10 +1182,11 @@ def compute_masked_color_psnr(gt_rgb, pred_rgb, occ_thresh=0.1, max_val=1.0):
     Returns:
         float: PSNR value (dB)
     """
-    # Handle batch dimension
+    if gt_rgb.shape != pred_rgb.shape or gt_rgb.ndim not in (4, 5):
+        raise ValueError("Expected matching [C,D,H,W] or [B,C,D,H,W] tensors")
     if gt_rgb.dim() == 5:
-        gt_rgb = gt_rgb.reshape(-1, *gt_rgb.shape[2:])
-        pred_rgb = pred_rgb.reshape(-1, *pred_rgb.shape[2:])
+        return sum(compute_masked_color_psnr(x, y, occ_thresh, max_val)
+                   for x, y in zip(gt_rgb, pred_rgb)) / len(gt_rgb)
 
     # Ensure same device
     pred_rgb = pred_rgb.to(gt_rgb.device)
@@ -1272,6 +1274,7 @@ def evaluate_validation_voxel(
     masked_psnrs = []
 
     last_model_output = None
+    paper = getattr(getattr(model, "module", model), "rgb_paper_components", ())
 
     for batch in val_dataloader:
         vox = batch["voxels"].to(device)
@@ -1288,6 +1291,7 @@ def evaluate_validation_voxel(
             recon_loss_func=recon_loss_func,
             beta_obj=beta_obj,
             meta=meta,
+            **({"gt_occ_mask": batch.get("fg_mask")} if paper else {}),
         )
 
         loss_dict = model_output['loss_dict']

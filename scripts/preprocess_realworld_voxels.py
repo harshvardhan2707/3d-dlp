@@ -251,6 +251,7 @@ def voxelize_augmented(
     cache_name="voxel_cache",
     cache_suffix="",
     max_files=None,
+    save_occupancy=False,
 ):
     """Voxelize all augmented PLY files."""
     cache_name = f"{cache_name}{cache_suffix}"
@@ -307,6 +308,9 @@ def voxelize_augmented(
         vox = vg.to_dense().cpu()
         md = vg.meta_dict()
         md_cpu = {k: (v.cpu() if torch.is_tensor(v) else v) for k, v in md.items()}
+
+        if save_occupancy:
+            md_cpu["occupancy"] = vg.occupancy.cpu()
 
         # Save
         torch.save(vox, vox_path)
@@ -473,6 +477,8 @@ def main():
                         help="Don't include RGB (xyz only)")
     parser.add_argument("--no_normalize", action="store_true",
                         help="Don't normalize to unit cube")
+    parser.add_argument("--save_occupancy", action="store_true",
+                        help="Save point-derived occupancy alongside augmented RGB grids")
     parser.add_argument("--include_augmented", action="store_true",
                         help="Also process the augmented folder")
     parser.add_argument("--cache_name", type=str, default="voxel_cache",
@@ -498,7 +504,9 @@ def main():
         table_types = args.tables
         print(f"Processing specified table types: {table_types}")
 
-    if len(table_types) == 0:
+    if args.save_occupancy and (not args.include_augmented or args.voxel_mode != "avg_rgb" or args.no_rgb):
+        parser.error("--save_occupancy requires --include_augmented with RGB and avg_rgb")
+    if len(table_types) == 0 and not args.include_augmented:
         print("No table types found! Make sure the root directory contains folders like round_table/, long_table/, etc.")
         return
 
@@ -535,6 +543,7 @@ def main():
         if args.include_augmented:
             voxelize_augmented(
                 root=args.root,
+                save_occupancy=args.save_occupancy,
                 grid_whd=tuple(args.grid_whd),
                 voxel_mode=args.voxel_mode,
                 include_rgb=not args.no_rgb,
@@ -565,6 +574,7 @@ def main():
     if args.include_augmented:
         voxelize_augmented(
             root=args.root,
+            save_occupancy=args.save_occupancy,
             grid_whd=tuple(args.grid_whd),
             voxel_mode=args.voxel_mode,
             include_rgb=not args.no_rgb,

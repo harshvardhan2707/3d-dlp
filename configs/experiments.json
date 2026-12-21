@@ -1,0 +1,15 @@
+{
+  "aloha": {
+    "root": "data/voxel_cache/aloha_cloth_debug",
+    "num_epochs": 30
+  },
+  "rgbd_sd_v2": {
+    "root": "data/voxel_cache/rgbd_sd_v2_paper",
+    "num_epochs": 15
+  },
+  "rlbench": {
+    "root": "data/rlbench",
+    "num_epochs": 100,
+    "frame_stride": 5
+  }
+}

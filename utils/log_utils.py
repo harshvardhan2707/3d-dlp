@@ -53,6 +53,13 @@ def load_checkpoint(path, model, optimizer=None, scheduler=None, map_location="c
         model.load_state_dict(obj["model"], strict=False)
         if optimizer is not None and obj.get("optimizer") is not None:
             optimizer.load_state_dict(obj["optimizer"])
+            for parameter, state in optimizer.state.items():
+                dense_layout = getattr(parameter, "_dlp_dense_layout", None)
+                if dense_layout is not None:
+                    dense_shape, order = dense_layout
+                    for name, value in state.items():
+                        if isinstance(value, torch.Tensor) and tuple(value.shape) == dense_shape:
+                            state[name] = value.permute(order).contiguous()
         if scheduler is not None and obj.get("scheduler") is not None:
             scheduler.load_state_dict(obj["scheduler"])
         _rng_state_load(obj.get("rng_state", {}))

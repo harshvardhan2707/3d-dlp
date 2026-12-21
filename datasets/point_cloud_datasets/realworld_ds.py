@@ -56,11 +56,13 @@ class RealWorldVoxelDataset(Dataset):
         cache_suffix: str = "",                   # e.g., "_debug" for voxel_cache_debug
         device: Optional[torch.device] = None,
         kmeans_cache_dir: Optional[str] = None,
+        require_occupancy: bool = False,
     ):
         self.root = os.path.abspath(root)
         self.split = split
         self.device = device
         self.kmeans_cache_dir = kmeans_cache_dir
+        self.require_occupancy = require_occupancy
         self.include_augmented = include_augmented
 
         # Use root directly as cache directory
@@ -219,8 +221,13 @@ class RealWorldVoxelDataset(Dataset):
                 vox = vox.to(self.device, non_blocking=True)
             meta = {k: (v.to(self.device) if torch.is_tensor(v) else v) for k, v in meta.items()}
 
-        # Create foreground mask
-        if isinstance(vox, torch.Tensor) and vox.dim() == 4:
+        if "occupancy" in meta:
+            fg_mask = meta.pop("occupancy").bool()
+            if fg_mask.shape != vox.shape[-3:]:
+                raise ValueError(f"Invalid occupancy shape for {vox_path}")
+        elif self.require_occupancy:
+            raise ValueError(f"Missing geometry mask for {vox_path}. Rebuild with --save_occupancy.")
+        elif isinstance(vox, torch.Tensor) and vox.dim() == 4:
             if vox.shape[0] == 1:
                 fg_mask = (vox[0] > 0).to(torch.bool)
             else:

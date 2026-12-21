@@ -9,6 +9,7 @@ import numpy as np
 import math
 from torchvision import models
 from collections import namedtuple
+from functools import lru_cache
 import os
 import hashlib
 import requests
@@ -285,7 +286,180 @@ class AttnBlock(nn.Module):
         return x + h_
 
 
+@lru_cache(maxsize=1)
+def _spconv():
+    try:
+        import spconv.pytorch as spconv
+    except ImportError as exc:
+        raise ImportError("The 3D DLP encoder requires spconv 2.x.") from exc
+    return spconv
+
+
+class _SparsePointwiseConv(nn.Module):
+    kernel_size = (1, 1, 1)
+    subm = True
+    _dlp_conv3d = True
+
+    def __init__(self, in_channels, out_channels):
+        super().__init__()
+        self.out_channels = out_channels
+        # Keep the existing weight layout and project only the active feature rows.
+        self.weight = nn.Parameter(torch.empty(out_channels, in_channels, 1, 1, 1))
+        self.bias = nn.Parameter(torch.empty(out_channels))
+        bound = in_channels ** -0.5
+        nn.init.uniform_(self.weight, -bound, bound)
+        nn.init.uniform_(self.bias, -bound, bound)
+
+    def forward(self, x):
+        return x.replace_feature(F.linear(x.features, self.weight[:, :, 0, 0, 0], self.bias))
+
+
+def _sparse_conv3d(in_channels, out_channels, kernel_size, *, stride=1, padding=0,
+                   submanifold=True, indice_key=None):
+    if kernel_size == 1 and submanifold:
+        return _SparsePointwiseConv(in_channels, out_channels)
+    spconv = _spconv()
+    conv_type = spconv.SubMConv3d if submanifold else spconv.SparseConv3d
+    conv = conv_type(in_channels, out_channels, kernel_size, stride=stride,
+                     padding=padding, indice_key=indice_key)
+    conv._dlp_conv3d = True
+    return conv
+
+
+def _to_sparse(x, active_mask=None):
+    if active_mask is None:
+        active_mask = x.ne(0).any(dim=1)
+    batch, depth, height, width = active_mask.nonzero(as_tuple=True)
+    indices = torch.stack((batch, depth, height, width), dim=1).int().contiguous()
+    features = x.permute(0, 2, 3, 4, 1)[batch, depth, height, width].contiguous()
+    return _spconv().SparseConvTensor(features, indices, list(x.shape[2:]), x.shape[0])
+
+
+def _pad_sparse(x, left, right, mode):
+    """Extend the grid, adding feature rows only for replicated boundary voxels."""
+    indices, features = x.indices, x.features
+    if mode == 'replicate':
+        for axis, (size, before, after) in enumerate(zip(x.spatial_shape, left, right), 1):
+            index_parts, feature_parts = [indices], [features]
+            for edge, steps in ((0, range(-1, -before - 1, -1)),
+                                (size - 1, range(1, after + 1))):
+                if not steps:
+                    continue
+                at_edge = indices[:, axis] == edge
+                edge_indices, edge_features = indices[at_edge], features[at_edge]
+                for step in steps:
+                    halo = edge_indices.clone()
+                    halo[:, axis] += step
+                    index_parts.append(halo)
+                    feature_parts.append(edge_features)
+            indices = torch.cat(index_parts, dim=0)
+            features = torch.cat(feature_parts, dim=0)
+    if any(left):
+        indices = indices + indices.new_tensor((0, *left))
+    shape = [size + before + after for size, before, after in zip(x.spatial_shape, left, right)]
+    return _spconv().SparseConvTensor(features, indices, shape, x.batch_size)
+
+
+def _spatial_conv(x, conv, padding_mode):
+    if padding_mode != 'replicate' or tuple(conv.kernel_size) == (1, 1, 1):
+        return conv(x)
+    halo = tuple(size // 2 for size in conv.kernel_size)
+    out = conv(_pad_sparse(x, halo, halo, padding_mode))
+    if conv.subm:
+        # Submanifold convolutions preserve row order, including the original rows first.
+        return x.replace_feature(out.features[:x.features.shape[0]].contiguous())
+    return out
+
+
+def _sparse_group_norm(x, norm):
+    """Use full-grid GroupNorm statistics, treating omitted feature rows as zero."""
+    features = x.features
+    values = features.float() if features.dtype in (torch.float16, torch.bfloat16) else features
+    groups = values.reshape(values.shape[0], norm.num_groups, norm.num_channels // norm.num_groups)
+    batch = x.indices[:, 0].long()
+    moments = torch.cat((groups.sum(dim=2), groups.square().sum(dim=2)), dim=1)
+    totals = moments.new_zeros((x.batch_size, moments.shape[1])).index_add_(0, batch, moments)
+    depth, height, width = x.spatial_shape
+    count = depth * height * width * groups.shape[2]
+    mean, second_moment = (totals / count).chunk(2, dim=1)
+    inv_std = ((second_moment - mean.square()).clamp_min(0) + norm.eps).rsqrt()
+    normalized = ((groups - mean[batch, :, None]) * inv_std[batch, :, None]).reshape_as(values)
+    return (normalized * norm.weight + norm.bias).to(features.dtype)
+
+
+class _SparseEncoderBlock(nn.Module):
+    def __init__(self, in_channels, out_channels, residual, dropout, padding_mode, indice_key):
+        super().__init__()
+        self.residual = residual
+        self.padding_mode = padding_mode
+        self.dropout = nn.Dropout(dropout)
+        if residual:
+            self.norm1 = _norm3d(in_channels)
+            self.conv1 = _sparse_conv3d(in_channels, out_channels, 3, padding=1, indice_key=indice_key)
+            self.norm2 = _norm3d(out_channels)
+            self.conv2 = _sparse_conv3d(out_channels, out_channels, 3, padding=1, indice_key=indice_key)
+            self.nin_shortcut = (_sparse_conv3d(in_channels, out_channels, 1)
+                                 if in_channels != out_channels else nn.Identity())
+        else:
+            self.conv = _sparse_conv3d(in_channels, out_channels, 3, padding=1, indice_key=indice_key)
+            self.norm = _norm3d(out_channels)
+
+    def forward(self, x):
+        if self.residual:
+            h = x.replace_feature(nonlinearity(_sparse_group_norm(x, self.norm1)))
+            h = _spatial_conv(h, self.conv1, self.padding_mode)
+            h = h.replace_feature(self.dropout(nonlinearity(_sparse_group_norm(h, self.norm2))))
+            h = _spatial_conv(h, self.conv2, self.padding_mode)
+            return h.replace_feature(h.features + self.nin_shortcut(x).features)
+        h = _spatial_conv(x, self.conv, self.padding_mode)
+        return h.replace_feature(self.dropout(nonlinearity(_sparse_group_norm(h, self.norm))))
+
+
+class _SparseEncoderDownsample(nn.Module):
+    def __init__(self, channels, with_conv, padding_mode):
+        super().__init__()
+        self.with_conv = with_conv
+        self.padding_mode = padding_mode
+        if with_conv:
+            self.conv = _sparse_conv3d(channels, channels, 3, stride=2, submanifold=False)
+        else:
+            self.avg = nn.AvgPool3d(2, stride=2)
+
+    def forward(self, x):
+        if self.with_conv:
+            # The dense encoder pads the high side before the valid stride-2 convolution.
+            return self.conv(_pad_sparse(x, (0, 0, 0), (1, 1, 1), self.padding_mode))
+        return _to_sparse(self.avg(x.dense()))
+
+
+class _SparseEncoderAttention(nn.Module):
+    def __init__(self, channels):
+        super().__init__()
+        self.norm = _norm3d(channels)
+        self.scale = channels ** -0.5
+        self.q = _sparse_conv3d(channels, channels, 1)
+        self.k = _sparse_conv3d(channels, channels, 1)
+        self.v = _sparse_conv3d(channels, channels, 1)
+        self.proj_out = _sparse_conv3d(channels, channels, 1)
+
+    def forward(self, x):
+        h = x.replace_feature(_sparse_group_norm(x, self.norm))
+        q, k, v = (proj(h).features for proj in (self.q, self.k, self.v))
+        batch_indices = x.indices[:, 0]
+        features = torch.empty_like(v)
+        for batch in range(x.batch_size):
+            rows = batch_indices == batch
+            attention = ((q[rows] @ k[rows].transpose(0, 1)) * self.scale).softmax(dim=1)
+            features[rows] = attention @ v[rows]
+        out = self.proj_out(x.replace_feature(features))
+        return x.replace_feature(x.features + out.features)
+
+
 class Encoder(nn.Module):
+    """Voxel encoder with a sparse backbone and dense input and output interfaces."""
+
+    _version = 2
+
     def __init__(self, *, ch, ch_mult=(1, 2, 4, 8), num_res_blocks, residual=True,
                  attn_resolutions, dropout=0.0, resamp_with_conv=True, in_channels,
                  resolution, z_channels, double_z=True, padding_mode='zeros', attention=False,
@@ -297,17 +471,20 @@ class Encoder(nn.Module):
         self.num_res_blocks = num_res_blocks
         self.resolution = resolution  # assume cubic D=H=W=resolution
         self.in_channels = in_channels
+        if padding_mode not in ('zeros', 'replicate'):
+            raise ValueError("The sparse voxel encoder supports 'zeros' and 'replicate' padding.")
         self.padding_mode = padding_mode
         self.use_attention = attention
         self.residual = residual
         self.mid_blocks = mid_blocks
 
-        block_nn = ResnetBlock if self.residual else ConvBlock
-
         first_conv_pad = in_conv_kernel_size // 2
-        self.conv_in = nn.Conv3d(in_channels, self.ch, kernel_size=in_conv_kernel_size, stride=1,
-                                 padding=first_conv_pad,
-                                 padding_mode=self.padding_mode)
+        submanifold = in_conv_kernel_size % 2 == 1
+        self.conv_in = _sparse_conv3d(
+            in_channels, ch, in_conv_kernel_size, submanifold=submanifold,
+            padding=first_conv_pad if submanifold or padding_mode == 'zeros' else 0,
+            indice_key='encoder_0' if in_conv_kernel_size == 3 else None,
+        )
 
         curr_res = resolution
         in_ch_mult = (1,) + tuple(ch_mult)
@@ -317,73 +494,119 @@ class Encoder(nn.Module):
             attn = nn.ModuleList()
             block_in = ch * in_ch_mult[i_level]
             block_out = ch * ch_mult[i_level]
+            indice_key = f'encoder_{i_level}'
             for _ in range(self.num_res_blocks):
-                block.append(block_nn(in_channels=block_in,
-                                      out_channels=block_out,
-                                      temb_channels=self.temb_ch,
-                                      dropout=dropout, padding_mode=self.padding_mode))
+                block.append(_SparseEncoderBlock(block_in, block_out, residual, dropout,
+                                                 padding_mode, indice_key))
                 block_in = block_out
                 if curr_res in attn_resolutions:
-                    attn.append(AttnBlock(block_in) if attention else nn.Identity())
+                    attn.append(_SparseEncoderAttention(block_in) if attention else nn.Identity())
             down = nn.Module()
             down.block = block
             down.attn = attn
             if i_level != self.num_resolutions - 1:
-                down.downsample = Downsample(block_in, resamp_with_conv, padding_mode=self.padding_mode)
+                down.downsample = _SparseEncoderDownsample(block_in, resamp_with_conv, padding_mode)
                 curr_res = curr_res // 2
             self.down.append(down)
 
-        # middle
+        indice_key = f'encoder_{self.num_resolutions - 1}'
         self.mid = nn.Module()
         if self.mid_blocks:
-            self.mid.block_1 = block_nn(in_channels=block_in, out_channels=block_in,
-                                        temb_channels=self.temb_ch, dropout=dropout, padding_mode=self.padding_mode)
-            self.mid.attn_1 = AttnBlock(block_in) if attention else nn.Identity()
-            self.mid.block_2 = block_nn(in_channels=block_in, out_channels=block_in,
-                                        temb_channels=self.temb_ch, dropout=dropout, padding_mode=self.padding_mode)
+            self.mid.block_1 = _SparseEncoderBlock(block_in, block_in, residual, dropout,
+                                                   padding_mode, indice_key)
+            self.mid.attn_1 = _SparseEncoderAttention(block_in) if attention else nn.Identity()
+            self.mid.block_2 = _SparseEncoderBlock(block_in, block_in, residual, dropout,
+                                                   padding_mode, indice_key)
         else:
             self.mid.block_1 = nn.Identity()
             self.mid.attn_1 = nn.Identity()
             self.mid.block_2 = nn.Identity()
 
-        # end
         self.norm_out = _norm3d(block_in) if self.residual else nn.Identity()
-        self.conv_out = nn.Conv3d(block_in, 2 * z_channels if double_z else z_channels,
-                                  kernel_size=3, stride=1, padding=1,
-                                  padding_mode=self.padding_mode)
+        self.conv_out = _sparse_conv3d(block_in, 2 * z_channels if double_z else z_channels,
+                                      3, padding=1, indice_key=indice_key)
         self.conv_output_size = self.calc_conv_output_size()
 
     def calc_conv_output_size(self):
-        with torch.no_grad():
-            dummy_input = torch.zeros(1, self.in_channels, self.resolution, self.resolution, self.resolution)
-            dummy_out = self.forward(dummy_input)
-        # returns [C_out, D_out, H_out, W_out]
-        return dummy_out.shape[1:]
+        return torch.Size((self.conv_out.out_channels, *self._output_shape((self.resolution,) * 3)))
 
-    def forward(self, x):
-        # x: [B, C, D, H, W]
-        temb = None
-        hs = [self.conv_in(x)]
-        for i_level in range(self.num_resolutions):
-            for i_block in range(self.num_res_blocks):
-                h = self.down[i_level].block[i_block](hs[-1], temb)
-                if len(self.down[i_level].attn) > 0:
-                    h = self.down[i_level].attn[i_block](h)
-                hs.append(h)
-            if i_level != self.num_resolutions - 1:
-                hs.append(self.down[i_level].downsample(hs[-1]))
+    def _output_shape(self, spatial_shape):
+        stem_growth = int(not self.conv_in.subm)
+        stride = 2 ** (self.num_resolutions - 1)
+        return [(size + stem_growth) // stride for size in spatial_shape]
 
-        h = hs[-1]
+    def _empty_output(self, x, output_shape):
+        zeros = x.features.new_zeros((x.batch_size, self.conv_out.out_channels, *output_shape))
+        if torch.is_grad_enabled():
+            # Keep empty batches differentiable, including when all replicas are empty.
+            zero = x.features.sum()
+            for parameter in self.parameters():
+                zero = zero + parameter.reshape(-1)[0].to(zero.dtype) * 0
+            zeros = zeros + zero
+        return zeros
+
+    def forward(self, x, active_mask=None):
+        """Encode [B,C,D,H,W], optionally using a boolean active mask [B,D,H,W]."""
+        if x.ndim != 5 or x.shape[1] != self.in_channels:
+            raise ValueError(f'Expected a [B,{self.in_channels},D,H,W] voxel tensor.')
+        if active_mask is not None and (active_mask.dtype != torch.bool or
+                                        active_mask.shape != x.shape[:1] + x.shape[2:]):
+            raise ValueError('active_mask must be a boolean tensor with shape [B,D,H,W].')
+        output_shape = self._output_shape(x.shape[2:])
+        if min(output_shape) < 1:
+            raise ValueError('The voxel grid is too small for the encoder downsampling stages.')
+
+        h = _to_sparse(x, active_mask)
+        if h.features.shape[0] == 0:
+            return self._empty_output(h, output_shape)
+        h = _spatial_conv(h, self.conv_in, self.padding_mode)
+        for level in self.down:
+            for i, block in enumerate(level.block):
+                h = block(h)
+                if len(level.attn) > 0:
+                    h = level.attn[i](h)
+            if hasattr(level, 'downsample'):
+                h = level.downsample(h)
+                if h.features.shape[0] == 0:
+                    return self._empty_output(h, output_shape)
+
         if self.mid_blocks:
-            h = self.mid.block_1(h, temb)
+            h = self.mid.block_1(h)
             h = self.mid.attn_1(h)
-            h = self.mid.block_2(h, temb)
+            h = self.mid.block_2(h)
 
         if self.residual:
-            h = self.norm_out(h)
-            h = nonlinearity(h)
-        h = self.conv_out(h)
-        return h
+            h = h.replace_feature(nonlinearity(_sparse_group_norm(h, self.norm_out)))
+        return _spatial_conv(h, self.conv_out, self.padding_mode).dense()
+
+    def _load_from_state_dict(self, state_dict, prefix, local_metadata, strict,
+                              missing_keys, unexpected_keys, error_msgs):
+        native_convs = {name: layer for name, layer in self.named_modules()
+                        if getattr(layer, '_dlp_conv3d', False) and not isinstance(layer, _SparsePointwiseConv)}
+        for layer in native_convs.values():
+            layer.weight._dlp_dense_layout = None
+        if local_metadata.get('version', 1) < self._version:
+            from spconv import constants
+            from spconv.core import ConvAlgo
+
+            for name, layer in native_convs.items():
+                key = prefix + name + '.weight'
+                if key not in state_dict:
+                    continue
+                weight = state_dict[key]
+                dense_shape = (layer.out_channels, layer.in_channels, *layer.kernel_size)
+                if tuple(weight.shape) != dense_shape:
+                    continue
+                if getattr(constants, 'ALL_WEIGHT_IS_KRSC', False) or layer.algo != ConvAlgo.Native:
+                    order = (0, 2, 3, 4, 1)  # KRSC
+                elif constants.FILTER_HWIO:
+                    order = (2, 3, 4, 1, 0)  # RSCK in older spconv versions
+                else:
+                    order = (2, 3, 4, 0, 1)  # RSKC in older spconv versions
+                state_dict[key] = weight.permute(order).contiguous()
+                layer.weight._dlp_dense_layout = dense_shape, order
+        super()._load_from_state_dict(state_dict, prefix, local_metadata, strict,
+                                      missing_keys, unexpected_keys, error_msgs)
 
 class Decoder(nn.Module):
     """

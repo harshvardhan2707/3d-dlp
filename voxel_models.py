@@ -133,6 +133,9 @@ class DLP(nn.Module):
                  depth_feature_dim=16,  # depth feature dimension if separate encoding
                  split_loss=False,  # split loss into components for logging
                  depth_loss_ratio=1.0,  # weight of depth loss if split_loss is True
+                 rgb_paper_components=(),
+                 surface_intensity_weight=0.0,
+                 empty_rgb_weight=0.0,
                  ):
         super(DLP, self).__init__()
         """
@@ -243,13 +246,26 @@ class DLP(nn.Module):
 
         Note: Patch extraction and stitching use differentiable spatial transformer networks (STN).
         """
+        self.rgb_paper_components = frozenset(rgb_paper_components)
+        self.surface_intensity_weight = surface_intensity_weight
+        self.empty_rgb_weight = empty_rgb_weight
+        if any(not 0 <= w < float("inf") for w in (surface_intensity_weight, empty_rgb_weight)):
+            raise ValueError("RGB loss weights must be finite and nonnegative")
+        if (surface_intensity_weight or empty_rgb_weight) and "reconstruction" not in self.rgb_paper_components:
+            raise ValueError("Surface supervision requires the masked RGB reconstruction preset")
+        unknown = self.rgb_paper_components - {"proposals", "scale_prior", "reconstruction", "compositing"}
+        if unknown:
+            raise ValueError(f"Unknown RGB paper components: {sorted(unknown)}")
+        if self.rgb_paper_components and (cdim != 3 or normalize_rgb or timestep_horizon != 1):
+            raise ValueError("RGB paper components require static RGB voxels in [0, 1]")
         self.occupancy_mode = (cdim ==1)
         self.cdim = cdim  # number of input image channels
         self.image_size = image_size
         self.normalize_rgb = normalize_rgb  # normalize to [-1, 1] or keep [0, 1]
         self.n_views = n_views  # number of input views (e.g., multiple cameras)
         self.dropout = dropout
-        self.num_patches = int((image_size // patch_size) ** 2)
+        patch_dims = 3 if "proposals" in self.rgb_paper_components else 2
+        self.num_patches = int((image_size // patch_size) ** patch_dims)
         self.filter_particles_in_decoder = (timestep_horizon > 1)
         # self.filter_particles_in_decoder = False
         self.n_kp_per_patch = n_kp_per_patch
@@ -316,8 +332,11 @@ class DLP(nn.Module):
 
         # priors
         self.register_buffer('logvar_kp', torch.log(torch.tensor(1.0 ** 2)))
-        self.register_buffer('mu_scale_prior',
-                             torch.tensor(np.log(0.75 * self.anchor_s / (1 - 0.75 * self.anchor_s + 1e-5))))
+        if "scale_prior" in self.rgb_paper_components:
+            scale_mean = torch.logit(torch.tensor(float(self.anchor_s)))
+        else:
+            scale_mean = torch.tensor(np.log(0.75 * self.anchor_s / (1 - 0.75 * self.anchor_s + 1e-5)))
+        self.register_buffer('mu_scale_prior', scale_mean)
         self.register_buffer('logvar_scale_p', torch.log(torch.tensor(scale_std ** 2)))
         self.register_buffer('logvar_offset_p', torch.log(torch.tensor(offset_std ** 2)))
         self.register_buffer('obj_on_a_p', torch.tensor(obj_on_alpha))
@@ -467,12 +486,17 @@ class DLP(nn.Module):
 
         # prior
         self.prior_module = self.encoder_module.prior_encoder
+        if "proposals" in self.rgb_paper_components:
+            km = self.prior_module.rgb_km
+            km.paper_prior = True
+            km.keep_top, km.sample_m, km.iters, km.tol = 4000, 2048, 5, 0.0
         particle_anchors = self.encoder_module.patch_centers[:, :-1]  # [1, n_patches, 2], no need for (0,0)-the bg
         particle_anchors = particle_anchors.unsqueeze(-2).repeat(1, 1, self.n_kp_per_patch, 1).view(1, -1, 2)
         # [1, n_patches * n_kp_per_patch, 2]
 
         # decoder
         self.decoder_module = DLPDecoder(cdim=cdim, image_size=image_size,
+                                         paper_compositing="compositing" in self.rgb_paper_components,
                                          learned_feature_dim=self.learned_feature_dim,
                                          learned_bg_feature_dim=self.learned_bg_feature_dim,
                                          anchor_s=anchor_s, n_kp_enc=self.n_kp_dec, pad_mode=pad_mode,
@@ -1131,7 +1155,13 @@ class DLP(nn.Module):
 
         # extract precomputed kmeans prior from meta if available
         precomputed_prior = None
-        if meta is not None and 'kmeans_kp' in meta and 'kmeans_cov' in meta:
+        if "proposals" in self.rgb_paper_components:
+            if timestep_horizon != 1 or (with_loss and gt_occ_mask is None):
+                raise ValueError("Paper RGB proposals require single frames and training occupancy masks")
+            # Legacy caches use different candidate sets and weights.
+            kp, cov, _ = self.prior_module.rgb_km(x.flatten(0, 1), occupancy=gt_occ_mask)
+            precomputed_prior = (kp, cov)
+        elif meta is not None and 'kmeans_kp' in meta and 'kmeans_cov' in meta:
             precomputed_prior = (meta['kmeans_kp'].to(x.device), meta['kmeans_cov'].to(x.device))
 
         # encode particles
@@ -2441,6 +2471,13 @@ class DLP(nn.Module):
         pred_rgb = rec_rgb                                     # [B*T,3,D,H,W]
 
         # --------- reconstruction (RGB) ----------
+        paper_loss = "reconstruction" in self.rgb_paper_components
+        if paper_loss:
+            if recon_loss_type != "mse" or gt_occ_mask is None or lambda_color != 500.0:
+                raise ValueError("Equation 17 requires MSE, ground-truth occupancy and lambda_color=500")
+            expected = (x_flat.shape[0], *x_flat.shape[2:])
+            if gt_occ_mask.shape not in (expected, (expected[0], 1, *expected[1:])):
+                raise ValueError(f"Expected occupancy [B,D,H,W] or [B,1,D,H,W], got {gt_occ_mask.shape}")
         # base per-voxel error (before any masking)
         if recon_loss_type == "l1":
             per_voxel_err = (pred_rgb - x_flat).abs()        # [B*T,3,D,H,W]
@@ -2465,30 +2502,6 @@ class DLP(nn.Module):
             mag = x_flat.abs().mean(dim=1, keepdim=True)                  # [B*T,1,D,H,W]
             occ_mask = (mag > occ_from_x_thresh).float()                  # 1 = "object", 0 = background
 
-        # --------- (A) GLOBAL LOSS (w/ GT occ_mask weighting) ----------
-        # Use GT occupancy instead of model bg_mask to avoid feedback loop:
-        # when particles turn off, model bg_mask -> 1 everywhere, which would
-        # drop fg weight from 5.0 to 0.1 and suppress the gradient signal
-        # that particles need to recover.
-        w_global = fg_weight * occ_mask + bg_weight * (1.0 - occ_mask)   # [B*T,1,D,H,W]
-
-        # broadcast to channels
-        w_global = w_global.expand(-1, pred_rgb.shape[1], -1, -1, -1)      # [B*T,3,D,H,W]
-
-        err_map_global = per_voxel_err * w_global                          # [B*T,3,D,H,W]
-        spatial_dims = tuple(range(1, err_map_global.dim()))               # sum over C,D,H,W
-        loss_rec_global = err_map_global.sum(dim=spatial_dims).mean()      # scalar
-
-        
-
-        # foreground-only masked MSE (like AE's masked loss)
-        w_mask = occ_mask.expand_as(per_voxel_err)                  # [B*T,3,D,H,W]
-        err_map_masked = per_voxel_err * w_mask                     # [B*T,3,D,H,W]
-        loss_rec_masked = err_map_masked.sum(dim=spatial_dims).mean()   # scalar
-
-        # mixing factor for masked vs global (can also be in self)
-        lambda_fg_rec = getattr(self, "lambda_fg_rec", 0.5)
-
         # --------- (C) CHROMA LOSS *only on foreground* (AE-style, summed like MSE) ----------
         # luminance
         L_gt = x_flat.mean(dim=1, keepdim=True)          # [B*T,1,D,H,W]
@@ -2505,28 +2518,25 @@ class DLP(nn.Module):
         chroma_spatial_dims = tuple(range(1, chroma_sq.dim()))  # (1,2,3,4)
         loss_color = chroma_sq.sum(dim=chroma_spatial_dims).mean()   # scalar
 
-
-
-
-        bg_mask_occ = 1.0 - occ_mask                    # [B*T,1,D,H,W]
-        bg_rgb = pred_rgb * bg_mask_occ                 # [B*T,3,D,H,W]
-        bg_norm = bg_mask_occ.expand_as(pred_rgb).sum().clamp_min(1.0)
-        loss_bg_zero = (bg_rgb ** 2).sum() / bg_norm    # scalar
-
-        # --------- (E) FINAL reconstruction loss ---------
-        # global + FG-masked + FG-chroma + BG-zero
-        # set lambda_color ~ 5.0 if you want it as strong as in the AE
-        loss_rec = (
-            loss_rec_global
-            + lambda_fg_rec * loss_rec_masked
-            + lambda_color * loss_color
-        )
-        lambda_bg_zero = 0.0
-        loss_rec = loss_rec + lambda_bg_zero * loss_bg_zero
-
-        # normalize reconstruction to match 2D image-model scale:
-        # 3D sums over D*H*W (64^3) vs 2D over H*W (64^2) — factor-of-D difference
-        loss_rec = loss_rec / pred_rgb.shape[2]  # divide by depth dim
+        if paper_loss:
+            # Eq. 17 sums over channels and space, averaging only across examples.
+            loss_rec = per_voxel_err.flatten(1).sum(1).mean() + lambda_color * loss_color
+            # The RGB residual splits into chroma and a shared channel offset.
+            # Three copies of the offset recover its squared RGB energy.
+            if self.surface_intensity_weight:
+                intensity = 3 * (L_pr - L_gt).square() * occ_mask
+                loss_rec = loss_rec + self.surface_intensity_weight * intensity.flatten(1).sum(1).mean()
+            if self.empty_rgb_weight:
+                # L1 keeps a gradient on faint predictions in empty space.
+                empty = pred_rgb.abs() * (1 - occ_mask)
+                loss_rec = loss_rec + self.empty_rgb_weight * empty.flatten(1).sum(1).mean()
+        else:
+            weights = fg_weight * occ_mask + bg_weight * (1.0 - occ_mask)
+            loss_rec_global = (per_voxel_err * weights).flatten(1).sum(1).mean()
+            loss_rec_masked = (per_voxel_err * occ_mask).flatten(1).sum(1).mean()
+            lambda_fg_rec = getattr(self, "lambda_fg_rec", 0.5)
+            loss_rec = (loss_rec_global + lambda_fg_rec * loss_rec_masked
+                        + lambda_color * loss_color) / pred_rgb.shape[2]
 
         # --------- per-particle local RGB loss (optional, supervised mask, in-loss) ----------
         loss_local = torch.tensor(0.0, device=x.device)
@@ -2617,7 +2627,7 @@ class DLP(nn.Module):
         alpha_entropy = torch.tensor(0.0, device=x.device)
         overlap_pen = torch.tensor(0.0, device=x.device)
 
-        if alpha_masks is not None:
+        if alpha_masks is not None and not paper_loss:
             # L1 sparsity over per-object α volumes
             if alpha_sparsity_weight > 0:
                 spatial = tuple(range(2, alpha_masks.dim()))   # sum over 1,D,H,W
