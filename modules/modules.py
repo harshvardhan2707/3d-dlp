@@ -6150,6 +6150,7 @@ class DLPDecoder(nn.Module):
                  separate_depth_features=False,  # separate depth features when using RGBD input
                  depth_feature_dim=4,  # depth feature dimension (if separate_depth_features)
                  paper_compositing=False,
+                 separate_occupancy=False,  # slots and background also predict occupancy, so RGB means color given occupied
                  ):
         """
         DLP Decoder Module
@@ -6206,6 +6207,7 @@ class DLPDecoder(nn.Module):
         """
         super(DLPDecoder, self).__init__()
         self.paper_compositing = paper_compositing
+        self.separate_occupancy = separate_occupancy
         self.occupancy_mode  = (cdim ==1)
         self.occupancy_prior = 0.05
         self.alpha_prior = 0.05  
@@ -6242,7 +6244,7 @@ class DLPDecoder(nn.Module):
         else:
             particle_dec_net = ObjectDecoderCNN
         
-        particle_out_ch = 1 if self.occupancy_mode else (cdim + 1)
+        particle_out_ch = 1 if self.occupancy_mode else (cdim + 1 + separate_occupancy)
         self.particle_dec = particle_dec_net(patch_size=self.obj_patch_size, num_chans=particle_out_ch,
                                             bottleneck_size=learned_feature_dim,
                                             use_resblock=self.use_resblock,
@@ -6258,7 +6260,7 @@ class DLPDecoder(nn.Module):
 
         self.num_obj_upsample = self.particle_dec.num_upsample # TODO:This never gets used
         # bg decoder
-        self.bg_dec = BgDecoder(cdim=cdim, image_size=image_size,
+        self.bg_dec = BgDecoder(cdim=cdim + separate_occupancy, image_size=image_size,
                                 pad_mode='replicate', learned_bg_feature_dim=learned_bg_feature_dim,
                                 use_resblock=use_resblock, context_dim=context_dim, film=decode_with_ctx,
                                 timestep_horizon=timestep_horizon,
@@ -6271,6 +6273,9 @@ class DLPDecoder(nn.Module):
                                 )
         self.num_bg_upsample = self.bg_dec.num_bg_upsample
         self.init_weights()
+        if separate_occupancy:  # Most voxels are empty, so start near 5% occupancy.
+            for dec in (self.particle_dec, self.bg_dec):
+                nn.init.constant_(dec.cnn.conv_out.bias[-1:], -3.)
 
     def init_weights(self):
         for m in self.modules():
@@ -6385,7 +6390,7 @@ class DLPDecoder(nn.Module):
         dec_patches: [B,N,C,ps,ps,ps]
         a_obj:       [B,N,1,H,W,L]
         content_obj: [B,N,Cc,H,W,L]  (Cc can be 1 for occupancy, 3 for RGB, etc.)
-        d_obj:       [B,N,1,H,W,L] or None
+        occ_obj:     [B,N,1,H,W,L] occupancy of each slot, or None without separate_occupancy
         """
         patches = self.particle_dec(z_features, context=z_ctx)        # [B*N, C, ps, ps, ps]
         patches = patches.view(-1, z_kp.shape[1], *patches.shape[1:]) # [B, N, C, ps, ps, ps]
@@ -6410,7 +6415,8 @@ class DLPDecoder(nn.Module):
             rgb_obj = torch.sigmoid(rgb_raw)                   # [0,1]
 
         
-        return patches, a_obj, rgb_obj, None                    # d_obj=None
+        occ_obj = patches_t[:, :, 1+self.cdim:].sigmoid() if self.separate_occupancy else None
+        return patches, a_obj, rgb_obj, occ_obj
 
     def composite_rgb(self, a_obj, rgb_obj, obj_on, eps=1e-6):
         # a_obj: [B,N,1,D,H,W] in [0,1], rgb_obj: [B,N,3,D,H,W]
@@ -6451,7 +6457,7 @@ class DLPDecoder(nn.Module):
                 "occ_prob_per_obj":   occ_prob,
                 "occ_prob_composite": p_obj,
             }
-        dec_rgb_patches, a_obj, rgb_obj, d_obj = self.decode_rgb_unified(
+        dec_rgb_patches, a_obj, rgb_obj, occ_obj = self.decode_rgb_unified(
             z_kp, z_features, z_scale=z_scale, z_ctx=z_ctx, translation=translation
         )
 
@@ -6459,8 +6465,11 @@ class DLPDecoder(nn.Module):
 
         # Composite (always uses z_depth for ordering)
         alpha_masks, bg_mask, dec_rgb_comp, dec_depth_comp = self.composite_rgb(a_obj, rgb_obj, obj_on)
+        occ_comp = None
+        if occ_obj is not None:  # same mixture weights as RGB
+            occ_comp = (alpha_masks / (alpha_masks.sum(dim=1, keepdim=True) + 1e-6) * occ_obj).sum(dim=1)
 
-        return dec_rgb_patches, dec_rgb_comp, alpha_masks, bg_mask, dec_depth_comp, dec_depth_patches, rgb_obj
+        return dec_rgb_patches, dec_rgb_comp, alpha_masks, bg_mask, dec_depth_comp, dec_depth_patches, rgb_obj, occ_comp
 
     def decode_all(
         self, z, z_scale, z_features, obj_on, z_depth,
@@ -6523,7 +6532,7 @@ class DLPDecoder(nn.Module):
         # RGB / RGBD PATH (unchanged)
         # =========================
         (dec_objects, dec_objects_trans, alpha_masks, bg_mask,
-        dec_depth_trans, dec_depth_patches, rgb_obj) = self.decode_objects(
+        dec_depth_trans, dec_depth_patches, rgb_obj, occ) = self.decode_objects(
             z, z_features, obj_on, z_depth=z_depth, z_scale=z_scale, z_ctx=z_ctx
         )
 
@@ -6533,6 +6542,9 @@ class DLPDecoder(nn.Module):
         if bg_rec.shape[-3:] != dec_objects_trans.shape[-3:]:
             bg_rec = F.interpolate(bg_rec, size=dec_objects_trans.shape[-3:], mode="trilinear", align_corners=False)
 
+        if occ is not None:
+            occ = occ + bg_mask * bg_rec[:, self.cdim:]        # [B*, 1, D,H,W]
+            bg_rec = bg_rec[:, :self.cdim]
         C_bg   = bg_rec.shape[1]
 
 
@@ -6569,6 +6581,7 @@ class DLPDecoder(nn.Module):
             'dec_depth_trans': dec_depth_trans,
             'dec_depth_patches': dec_depth_patches,
             'rgb_obj': rgb_obj,  
+            'occ': occ,
         }
 
 

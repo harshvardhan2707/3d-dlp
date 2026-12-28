@@ -172,6 +172,8 @@ def main():
     parser.add_argument('--steps-per-epoch', type=int)
     parser.add_argument('--surface-intensity-weight', type=float, default=0.)
     parser.add_argument('--empty-rgb-weight', type=float, default=0.)
+    parser.add_argument('--voxel-loss', action='store_true',
+                        help='predict occupancy apart from color, and train with occupancy BCE and L1 color on occupied voxels')
     parser.add_argument('--smoke', action='store_true')
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument('--evaluate', type=Path, metavar='WEIGHTS')
@@ -195,6 +197,10 @@ def main():
         cfg.update(steps_per_epoch=args.steps_per_epoch)
     if args.surface_intensity_weight or args.empty_rgb_weight:
         cfg.update(surface_intensity_weight=args.surface_intensity_weight, empty_rgb_weight=args.empty_rgb_weight)
+    if args.voxel_loss:
+        if args.surface_intensity_weight or args.empty_rgb_weight:
+            parser.error('--voxel-loss replaces the surface supervision weights')
+        cfg.update(separate_occupancy=True, rgb_paper_components=['proposals', 'scale_prior'])
     cfg.update(dataset=args.dataset, backend=args.backend, clustering=args.clustering,
                root=str(ROOT/cfg['root']))
     for key in ('ds','tasks','run_prefix'):
@@ -207,6 +213,8 @@ def main():
     name = f'{args.dataset}_{args.backend}_{args.clustering}_{job}'
     if args.surface_intensity_weight or args.empty_rgb_weight:
         name += f'_intensity{args.surface_intensity_weight:g}_empty{args.empty_rgb_weight:g}'
+    if args.voxel_loss:
+        name += '_voxel'
     folder = args.resume or ROOT/'runs'/name
     if args.smoke:
         if args.resume:

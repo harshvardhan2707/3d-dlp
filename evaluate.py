@@ -9,14 +9,18 @@ from eval.eval_vox import compute_masked_color_psnr, compute_occupancy_iou
 from utils.experiment_log import write_json
 
 
-def preview(target, prediction, mask, path):
+OCCUPIED = .3  # best mean IoU cutoff for models that predict occupancy separately
+
+
+def preview(target, prediction, mask, path, occ=None):
     """Render the highest occupied voxel in each column, with no color correction."""
     image = Image.new('RGB', (960, 352), 'white')
     draw = ImageDraw.Draw(image)
     for i, (rgb, visible, label) in enumerate((
         (target, mask, 'Observed'),
         (prediction, mask, 'RGB at observed surfaces'),
-        (prediction, prediction.norm(dim=0) > .25, 'Reconstruction (0.25)')
+        (prediction, prediction.norm(dim=0) > .25, 'Reconstruction (0.25)') if occ is None else
+        (prediction, occ >= OCCUPIED, f'Reconstruction (occupancy {OCCUPIED})')
     )):
         z = visible.size(0) - 1 - visible.flip(0).long().argmax(0)
         pixels = rgb.gather(1, z[None,None].expand(3,1,-1,-1)).squeeze(1)
@@ -37,19 +41,20 @@ def evaluate(model, dataset, folder, epoch, micro, smoke=False, split='val', abo
         model.posterior_seed = 200000+i
         output = model(x, deterministic=True, gt_occ_mask=mask)
         y = output['rec'].reshape_as(x)
+        occ = output.get('occ')
         gates = output['obj_on'].reshape(len(x), -1)
         assert torch.isfinite(y).all()
         if i == 0:
-            preview(x[0], y[0], mask[0], folder/'preview.png')
+            preview(x[0], y[0], mask[0], folder/'preview.png', None if occ is None else occ[0, 0])
         for j, name in enumerate(ids):
             surface = mask[j]
-            visible = y[j].norm(dim=0) > .1
+            visible = y[j].norm(dim=0) > .1 if occ is None else occ[j, 0] >= OCCUPIED
             hits = (visible & surface).sum()
             target = x[j].mean(0)[surface]
             predicted = y[j].mean(0)[surface]
             rows.append(dict(frame=name.tolist() if torch.is_tensor(name) else str(name),
                 psnr=float(compute_masked_color_psnr(x[j], y[j])),
-                iou=float(compute_occupancy_iou(x[j], y[j])),
+                iou=float(compute_occupancy_iou(x[j], y[j]) if occ is None else hits / (visible | surface).sum().clamp_min(1)),
                 active=int((gates[j]>.5).sum()),
                 sensor_precision=float(hits / visible.sum().clamp_min(1)),
                 sensor_recall=float(hits / surface.sum().clamp_min(1)),

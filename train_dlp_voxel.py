@@ -350,6 +350,7 @@ def train_dlp_pc(config_path='./configs/shapes.json'):
         split_loss=split_loss,
         depth_loss_ratio=depth_loss_ratio,
         rgb_paper_components=paper,
+        separate_occupancy=config.get('separate_occupancy', False),
 
         ).to(device)
 

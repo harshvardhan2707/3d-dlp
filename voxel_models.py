@@ -136,6 +136,7 @@ class DLP(nn.Module):
                  rgb_paper_components=(),
                  surface_intensity_weight=0.0,
                  empty_rgb_weight=0.0,
+                 separate_occupancy=False,  # predict occupancy apart from color and train both with the voxel loss
                  ):
         super(DLP, self).__init__()
         """
@@ -258,6 +259,12 @@ class DLP(nn.Module):
             raise ValueError(f"Unknown RGB paper components: {sorted(unknown)}")
         if self.rgb_paper_components and (cdim != 3 or normalize_rgb or timestep_horizon != 1):
             raise ValueError("RGB paper components require static RGB voxels in [0, 1]")
+        self.separate_occupancy = separate_occupancy
+        if separate_occupancy:
+            if cdim != 3 or normalize_rgb or timestep_horizon != 1:
+                raise ValueError("Separate occupancy requires static RGB voxels in [0, 1]")
+            if self.rgb_paper_components & {"reconstruction", "compositing"}:
+                raise ValueError("Separate occupancy replaces the paper's reconstruction and compositing components")
         self.occupancy_mode = (cdim ==1)
         self.cdim = cdim  # number of input image channels
         self.image_size = image_size
@@ -497,6 +504,7 @@ class DLP(nn.Module):
         # decoder
         self.decoder_module = DLPDecoder(cdim=cdim, image_size=image_size,
                                          paper_compositing="compositing" in self.rgb_paper_components,
+                                         separate_occupancy=separate_occupancy,
                                          learned_feature_dim=self.learned_feature_dim,
                                          learned_bg_feature_dim=self.learned_bg_feature_dim,
                                          anchor_s=anchor_s, n_kp_enc=self.n_kp_dec, pad_mode=pad_mode,
@@ -1363,7 +1371,7 @@ class DLP(nn.Module):
                        'obj_on_a': obj_on_a, 'obj_on_b': obj_on_b,
                        'obj_on': z_obj_on, 'mu_obj_on': mu_obj_on, 'dec_objects_original': dec_objects,
                        'dec_objects_original_rgb': dec_objects_rgb, 'dec_objects': dec_objects_trans, 'rgb_obj': rgb_obj,
-                       'bg_mask': bg_mask,
+                       'bg_mask': bg_mask, 'occ': dec_dict.get('occ'),
                        'mu_depth': mu_depth, 'logvar_depth': logvar_depth, 'z_depth': z_depth, 'mu_scale': mu_scale,
                        'logvar_scale': logvar_scale, 'z_scale': z_scale,
                        'alpha_masks': alpha_masks, 'mu_dyn': mu_dyn,
@@ -2518,7 +2526,17 @@ class DLP(nn.Module):
         chroma_spatial_dims = tuple(range(1, chroma_sq.dim()))  # (1,2,3,4)
         loss_color = chroma_sq.sum(dim=chroma_spatial_dims).mean()   # scalar
 
-        if paper_loss:
+        if self.separate_occupancy:
+            # Occupancy BCE everywhere, plus L1 color on occupied voxels only. Color is undefined elsewhere.
+            if gt_occ_mask is None:
+                raise ValueError("Separate occupancy requires gt_occ_mask")
+            with torch.autocast(x_flat.device.type, enabled=False):
+                occ = model_output['occ'].float().clamp(1e-5, 1 - 1e-5)
+                solid = occ_mask.float()
+                loss_occ = F.binary_cross_entropy(occ, solid, reduction='sum')
+                loss_l1 = ((pred_rgb.float() - x_flat.float()).abs() * solid).sum()
+            loss_rec = (loss_occ + 4 * loss_l1) / x_flat.shape[0] / pred_rgb.shape[2]
+        elif paper_loss:
             # Eq. 17 sums over channels and space, averaging only across examples.
             loss_rec = per_voxel_err.flatten(1).sum(1).mean() + lambda_color * loss_color
             # The RGB residual splits into chroma and a shared channel offset.
