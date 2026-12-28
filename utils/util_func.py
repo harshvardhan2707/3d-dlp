@@ -930,6 +930,34 @@ def spatial_transform(image, z_pos, z_scale, out_dims, inverse=False, eps=1e-9, 
     return F.grid_sample(image, grid, mode='bilinear', padding_mode=padding_mode, align_corners=False)
 
 
+def _border_axis_weights(position, scale, n_in, n_out, eps=1e-9):
+    """Linear interpolation with border padding along one axis, as a matrix [N, n_out, n_in]."""
+    grid = (torch.arange(n_out, device=position.device, dtype=position.dtype) * 2 + 1) / n_out - 1
+    where = grid[None] * (1 / (scale + eps))[:, None] - (position / (scale + eps))[:, None]
+    u = (((where + 1) * n_in - 1) / 2).clamp(0, n_in - 1)
+    low = u.detach().floor().clamp(max=n_in - 2).long()
+    frac = u - low
+    weights = u.new_zeros(len(u), n_out, n_in)
+    return weights.scatter(2, low[..., None], (1 - frac)[..., None]).scatter(2, low[..., None] + 1, frac[..., None])
+
+
+def paste_patches(patches, z_pos, z_scale, out_size):
+    """Same result as spatial_transform(..., inverse=True, padding_mode="border"), several times faster.
+
+    Boxes are only shifted and scaled, never rotated, so the 3D resampling splits into three 1D ones.
+    patches: [N, C, d, h, w], z_pos and z_scale: [N, 3] in (x, y, z), out_size: (D, H, W)
+    """
+    with torch.autocast(patches.device.type, enabled=False):
+        patches, z_pos, z_scale = patches.float(), z_pos.float(), z_scale.float()
+        n, c, d, h, w = patches.shape
+        D, H, W = out_size
+        ax, ay, az = [_border_axis_weights(z_pos[:, i], z_scale[:, i], a, b)
+                      for i, (a, b) in enumerate(((w, W), (h, H), (d, D)))]
+        out = torch.bmm(patches.reshape(n, c * d * h, w), ax.transpose(1, 2)).view(n, c * d, h, W)
+        out = torch.matmul(ay[:, None], out).view(n, c, d, H * W)
+        return torch.matmul(az[:, None], out).view(n, c, D, H, W)
+
+
 def generate_dlp_logo():
     logo = """
     ██████╗ ██╗     ██████╗ 

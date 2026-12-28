@@ -8,7 +8,7 @@ import torch
 import torch.nn as nn
 from torch.nn import functional as F
 from torch.distributions import Beta
-from utils.util_func import reparameterize, spatial_transform, create_masks_fast, create_masks_with_scale, \
+from utils.util_func import reparameterize, spatial_transform, paste_patches, create_masks_fast, create_masks_with_scale, \
     modulate
 # modules
 from modules.vision_modules import Encoder, Decoder
@@ -6333,10 +6333,12 @@ class DLPDecoder(nn.Module):
         patches_batch = patches_batch.reshape(-1, Cpatch, ps, ps, ps) # [B*N, Cpatch, ps, ps, ps]
         out_dims = (B * N, Cpatch, H, W, L)
 
-        # uses your 3D spatial_transform (already upgraded earlier)
-        trans = spatial_transform(
-            patches_batch, z_pos, z_scale, out_dims, inverse=True, padding_mode=padding_mode
-        )
+        if padding_mode == 'border':
+            trans = paste_patches(patches_batch, z_pos, z_scale, out_dims[-3:])
+        else:
+            trans = spatial_transform(
+                patches_batch, z_pos, z_scale, out_dims, inverse=True, padding_mode=padding_mode
+            )
         return trans.view(B, N, Cpatch, H, W, L)
 
 
