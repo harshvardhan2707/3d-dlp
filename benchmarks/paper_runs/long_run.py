@@ -29,6 +29,7 @@ a.add_argument('--level', type=int, default=0, help='occupied voxels more than t
 a.add_argument('--lift', type=float, default=1.)
 a.add_argument('--updates', type=int, default=0, help='0 = the full budget')
 a.add_argument('--micro', type=int, default=8)
+a.add_argument('--beta-kl', type=float, help='replaces the KL weight of the config; recorded in the saved config')
 
 root = Path(__file__).resolve().parents[2]
 SOURCE = root/'runs/gs_ref/source/dense'
@@ -122,6 +123,9 @@ def main(a):
     out = root/'runs/paper_runs'/a.data/a.name
     out.mkdir(parents=True, exist_ok=True)
     cfg = config(a.data)
+    kl = vars(a).pop('beta_kl')  # Kept out of the run settings, so that runs started before this option can still resume.
+    if kl is not None:
+        cfg['beta_kl'] = kl
     batch, epochs = BUDGET[a.data]
     ds = Shapes() if a.data == 'shapes' else Stack()
     per_epoch = len(ds)//batch

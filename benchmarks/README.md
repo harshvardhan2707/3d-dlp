@@ -16,7 +16,7 @@ Each model adds something to the one it is based on. "Folder" is the name used i
 
 | Name | Folder | What it is |
 |---|---|---|
-| Original | `base_learned` (ALOHA only) | The released 3D-DLP model and loss. Particles can switch off |
+| Original | `base_learned` (ALOHA), `original` (RLBench) | The released 3D-DLP model and loss. Particles can switch off |
 | Original, all particles on | `base` (ALOHA) | The same, but no particle may switch off. This is not the released setup |
 | Separate occupancy | `voxel_learned` (ALOHA), `base` (RLBench, despite the name) | Predicts "is this voxel filled" separately from its color. Color is only trained on filled voxels. `voxel` is the version with all particles kept on |
 | Background kept at the table | `table` | Separate occupancy + the background may not see or draw anything above the table |
@@ -36,10 +36,31 @@ larger released RLBench preset.
 - **ALOHA robot scenes**: all models above except `lift_low`, plus earlier loss and learning-rate variants
   (`base_bright`, `base_lr3`, `base_wide`, `voxel`, `voxel_render`, `voxel_particle`, `voxel_wide`, ...).
 - **RLBench**: Separate occupancy, True transparency, and both "small objects count more" models, two seeds each.
-  The original model has no short RLBench run yet.
+  The original model has two seeds as well (`original`, `original_seed`).
 
 Checks on the trained models, without more training: `edit.py` (move an object), `decomposition.py` (who holds what),
-`stability.py` and `tracking_report.py` (tracking), `speed.py` and `timing.py` (speed).
+`stability.py` and `tracking_report.py` (tracking), `released_metrics.py` (PSNR and IoU with the released functions), `speed.py` and `timing.py` (speed).
+
+**These short runs are preliminary.** The shared network uses a particle box of 1/8 of the scene (`anchor_s` 0.125), which the
+paper uses for its RGB-D data. The authors' RLBench config and the paper's default use 1/4, and the paper's own ablation
+finds 1/8 much worse on MimicGen Stack (11.75 against 20.15 dB). They compare our changes with the released model under equal settings, but
+they do not show an improvement over the published RLBench setup.
+
+## What "original" means
+
+`paper_runs/long_run.py --method original` builds the model with the released trainer's own construction code and uses the released
+model and loss from commit `c1e90ab`, without edits. Every run saves the SHA-256 of the model files it loaded. What is ours around it:
+
+- the training loop (same optimizer, learning rate and warmup; batch 32 on Stack is computed in parts of 8, and the model has no batch normalization)
+- the faster paste (`check_fast.py`: same loss, colors within 2e-6, gradients within 5e-5)
+- the data preparation described below
+- settings from the authors' `mimicgen_rgb.json`; batch 32 and 50 epochs on Stack follow the paper
+
+The released code is not identical to the paper's equations. Its reconstruction loss is divided by the grid depth (64) and has an
+extra term on filled voxels, and its blending and K-means proposals differ. A baseline with the paper's formulas has not been trained on
+Stack yet. Our run of the released code scores 17.1 dB there; the paper reports 20.15 dB.
+
+Our model also uses knowledge the original does not get: it takes the fullest height level as the table.
 
 ## Longer runs on the paper's datasets (`paper_runs/long_run.py`)
 
@@ -47,7 +68,7 @@ The original model and ours get the same network (23.1M parameters), frames, sta
 
 | Data | Frames | Budget | Original model | Our model |
 |---|---|---|---|---|
-| MimicGen Stack D0 | 4,408 (40 demos; 5 + 5 held out) | 50 epochs = 6,850 updates, batch 32 | 3 seeds | 3 seeds |
+| MimicGen Stack D0 | 4,408 (40 demos; 5 + 5 held out) | 50 epochs = 6,850 updates, batch 32 | 3 seeds, and 3 more with KL weight 0.2 (`--beta-kl 0.2`) | 3 seeds |
 | GenericShapes | 32,000 scenes | 20 epochs = 40,000 updates, batch 16 | 2 seeds, one of them trained earlier | 1 seed |
 
 "Our model" is "Small objects count more, tighter table": `--lift 5`, with `--margin 0 --level 0` on Stack and `--margin 1 --level 1`
