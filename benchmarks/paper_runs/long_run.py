@@ -3,6 +3,8 @@
 usage: long_run.py NAME --data stack|shapes --method original|ours --seed N [--margin M --lift W] [--updates N]
 
 original  the released model, loss and blending (frozen source of release c1e90ab)
+          with --code paper: the authors' commit a8eabc3 (Jan 26, 2026) and its Stack config. Its proposals match the paper (Lab and position,
+          4,000 kept, 2,048 sampled, 5 iterations) and its reconstruction loss is not yet divided by 64, unlike the release
 ours      separate occupancy with the voxel loss, background kept at table height, opacity ending at the box edge, the paper's blending rule
 Both use the same network, starting weights per seed, frame order, optimizer, microbatches and paste speed-up (same output).
 Exit code 75 asks the job script to queue the rest of the run again.
@@ -29,15 +31,20 @@ a.add_argument('--level', type=int, default=0, help='occupied voxels more than t
 a.add_argument('--lift', type=float, default=1.)
 a.add_argument('--updates', type=int, default=0, help='0 = the full budget')
 a.add_argument('--micro', type=int, default=8)
+a.add_argument('--code', choices=('release', 'paper'), default='release', help='which commit of the authors the original comes from')
 a.add_argument('--beta-kl', type=float, help='replaces the KL weight of the config; recorded in the saved config')
 
 root = Path(__file__).resolve().parents[2]
 SOURCE = root/'runs/gs_ref/source/dense'
+PAPER = root/'runs/gs_ref/source/paper_a8eabc3'
 OURS = root/'benchmarks/particle_opacity'
 BUDGET = dict(stack=(32, 50), shapes=(16, 20))  # Batch size, epochs.
 
 
-def config(data):
+def config(data, code='release'):
+    if code == 'paper':  # The authors' own Stack file, deleted before the release. Batch size and epochs follow the paper (BUDGET).
+        assert data == 'stack'
+        return json.loads((PAPER/'configs/experiments/rgb/mimicgen_rgb_stack.json').read_text())
     cfg = json.loads((root/'data/gs_ref/repro_gs.json').read_text())
     if data == 'stack':  # The authors' MimicGen RGB-voxel settings, 24 particles.
         theirs = json.loads((root/'3d-dlp/configs/mimicgen_rgb.json').read_text())
@@ -51,19 +58,26 @@ def seed_all(s):
     torch.manual_seed(s)
 
 
-def build(cfg, seed, out, data):
-    """The released trainer's own model construction."""
-    for p in (str(OURS), str(root/'benchmarks/aloha_box'), str(SOURCE)):
+def build(cfg, seed, out, data, code='release'):
+    """The authors' own model construction, taken from their trainer."""
+    source, made = PAPER if code == 'paper' else SOURCE, []
+    for p in (str(OURS), str(root/'benchmarks/aloha_box'), str(source)):
         sys.path.insert(0, p)
     sys.path.append(str(root.parent/'oc-hybrid-runtime/envs/dlp/lib/python3.10/site-packages'))  # Only for the plotting packages the trainer imports.
-    os.chdir(SOURCE)
+    os.chdir(source)
     import train_dlp_voxel as native
-    assert Path(native.__file__).resolve().parent == SOURCE
+    assert Path(native.__file__).resolve().parent == source
+    model = native.DLP
+
+    def keep(*a, **k):  # The January trainer does not return its model.
+        made.append(model(*a, **k))
+        return made[-1]
     seed_all(42+seed)
     with patch.object(native, 'get_config', return_value=dict(cfg, num_epochs=0)), patch.object(native, 'get_point_cloud_dataset', return_value=[0]), \
             patch.object(native, 'prepare_logdir', return_value=str(out)), patch.object(native, 'save_code_backup', return_value=''), \
-            patch.object(native, 'save_config'), patch.object(native, 'log_line'), patch.object(native, 'wandb'):
-        net = native.train_dlp_pc().cuda()
+            patch.object(native, 'save_config'), patch.object(native, 'log_line'), patch.object(native, 'wandb'), patch.object(native, 'DLP', keep):
+        native.train_dlp_pc()
+    net = made[0].cuda()
     if data == 'shapes' and seed == 0:  # The starting weights of the finished 40,000-update run.
         net.load_state_dict(torch.load(root/'runs/gs_ref/initial.pt', weights_only=True, map_location='cpu'), strict=True)
     return net, native
@@ -122,8 +136,9 @@ def main(a):
     assert os.environ.get('SLURM_JOB_ID') and torch.cuda.device_count() == 1
     out = root/'runs/paper_runs'/a.data/a.name
     out.mkdir(parents=True, exist_ok=True)
-    cfg = config(a.data)
-    kl = vars(a).pop('beta_kl')  # Kept out of the run settings, so that runs started before this option can still resume.
+    kl, code = vars(a).pop('beta_kl'), vars(a).pop('code')  # Kept out of the run settings, so that runs started before these options can still resume.
+    assert code == 'release' or a.method == 'original'
+    cfg = config(a.data, code)
     if kl is not None:
         cfg['beta_kl'] = kl
     batch, epochs = BUDGET[a.data]
@@ -132,12 +147,14 @@ def main(a):
     total = a.updates or per_epoch*epochs
     torch.backends.cudnn.allow_tf32 = torch.backends.cuda.matmul.allow_tf32 = True
     torch.backends.cudnn.deterministic, torch.backends.cudnn.benchmark = False, True
-    net, native = build(cfg, a.seed, out, a.data)
+    net, native = build(cfg, a.seed, out, a.data, code)
     now = adapt(net, a.method, a.margin)
     from losses import table_loss, voxel_loss
     from shared import source_record
     from train_all import restore_projection
     settings = dict(vars(a), batch=batch, total=total, frames=len(ds), config=cfg, parameters=sum(p.numel() for p in net.parameters()), source=source_record(net))
+    if code != 'release':
+        settings['code'] = code
     known = out/'settings.json'
     if known.exists():
         old = json.loads(known.read_text())
@@ -162,7 +179,8 @@ def main(a):
     def loss_of(x, warmup):
         solid = x.abs().sum(1) > 0
         p = net(x, warmup=warmup, with_loss=True, beta_kl=cfg['beta_kl'], beta_rec=cfg['beta_rec'], kl_balance=cfg['kl_balance'],
-                recon_loss_type=cfg['recon_loss_type'], recon_loss_func=native.calc_reconstruction_loss, beta_obj=cfg['beta_obj'], gt_occ_mask=solid)
+                recon_loss_type=cfg['recon_loss_type'], recon_loss_func=native.calc_reconstruction_loss, beta_obj=cfg['beta_obj'],
+                **(dict(lambda_color=cfg['lambda_color']) if code == 'paper' else dict(gt_occ_mask=solid)))
         parts = p['loss_dict']
         if a.method == 'original':
             return parts['loss'], p

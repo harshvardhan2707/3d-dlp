@@ -129,14 +129,15 @@ def main():
     for name in names:
         if name in ('public', 'finished'):
             path = root/('data/gs_ref/reference.pt' if name == 'public' else 'runs/gs_ref/dense/epoch20.pt')
-            method, margin, step, folder = 'original', 0, 38000 if name == 'public' else 40000, out/name
+            method, margin, step, folder, code = 'original', 0, 38000 if name == 'public' else 40000, out/name, 'release'
         else:
             run, _, file = name.partition('/')
             folder = out/run
             s = json.loads((folder/'settings.json').read_text())
             path, method, margin, step = folder/(file or 'final.pt'), s['method'], s['margin'], None
+            code = s.get('code', 'release')
         folder.mkdir(exist_ok=True)
-        net, _ = build(config(data), 0, folder, data)
+        net, _ = build(config(data, code), 0, folder, data, code)
         from train_all import restore_projection
         now = adapt(net, method, margin)
         ck = torch.load(path, weights_only=True, map_location='cpu')

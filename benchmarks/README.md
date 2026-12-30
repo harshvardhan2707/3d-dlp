@@ -57,8 +57,21 @@ model and loss from commit `c1e90ab`, without edits. Every run saves the SHA-256
 - settings from the authors' `mimicgen_rgb.json`; batch 32 and 50 epochs on Stack follow the paper
 
 The released code is not identical to the paper's equations. Its reconstruction loss is divided by the grid depth (64) and has an
-extra term on filled voxels, and its blending and K-means proposals differ. A baseline with the paper's formulas has not been trained on
-Stack yet. Our run of the released code scores 17.1 dB there; the paper reports 20.15 dB.
+extra term on filled voxels, and its blending and K-means proposals differ. Our run of the released code scores 17.1 dB on Stack; the paper reports 20.15 dB.
+
+### The commit closest to the paper: `a8eabc3`
+
+| | Paper | `a8eabc3` (Jan 26, 2026) | Release `c1e90ab` |
+|---|---|---|---|
+| Proposals cluster | Lab color and position | same | same (color only from `ae89943`, Jan 26, to `91eecef`, Apr 18) |
+| Voxels kept / sampled / iterations | 4,000 / 2,048 / 5 | same | 80,000 / 50,000 / 30 |
+| Reconstruction loss divided by 64 | no | no | yes, since `296733a`, Mar 26 |
+| Extra loss on filled voxels (weight 0.5) | not mentioned | yes | yes |
+| Extra loss per particle (weight 0.05) | not mentioned | yes | no |
+| "SSM" and "SSM Raw" ablation options | Table 3 | yes | no |
+| Stack config | batch 32, 50 demos | batch 32, 200 demos | no Stack config (removed in `12d7706`, Jun 9) |
+
+`long_run.py --method original --code paper` trains this commit with its own Stack config, on our 50 demos and for 50 epochs.
 
 Our model also uses knowledge the original does not get: it takes the fullest height level as the table.
 
