@@ -1,0 +1,49 @@
+<!DOCTYPE html><meta charset="utf-8"><title>test</title><iframe id="f" style="width:1200px;height:900px"></iframe><pre id="log"></pre>
+<script>
+// Clicks through the page as a person would and prints what it shows after each step.
+const f = document.getElementById('f'), say = t => document.getElementById('log').textContent += t + '\n';
+const wait = ms => new Promise(r => setTimeout(r, ms));
+(async () => {
+  try {
+    f.src = 'index.html'; await new Promise(r => f.onload = r);
+    const w = f.contentWindow, $ = id => w.document.getElementById(id);
+    w.addEventListener('error', e => say('ERROR ' + e.message));
+    const ready = async () => { for (let i = 0; i < 300 && !$('wait').hidden; i++) await wait(100); await wait(300); return $('wait').hidden ? '' : ' NOT READY: ' + $('wait').textContent; };
+    const facts = () => [$('f1').textContent, $('f2').textContent, $('f3').textContent, 'picked ' + w.document.querySelectorAll('#chips [aria-pressed=true]').length].join(' | ');
+    const n = () => +($('gl').dataset.paints || 0);
+    const step = async act => { const a = n(); act(); for (let i = 0; i < 200 && n() === a; i++) await wait(50); await wait(60); return facts(); };
+    const set = (id, v) => { $(id).value = v; $(id).dispatchEvent(new w.Event('input')); $(id).dispatchEvent(new w.Event('change')); };
+    say('start: ' + await ready() + facts());
+    if (location.hash === '#1') for (let i = 0; i < 6; i++) { $('try-' + i).click(); await wait(50); say($('try-' + i).textContent + ': ' + await ready() + facts() + ' | ' + $('f1t').textContent); }
+    if (location.hash === '#2') {
+      $('try-1').click(); await wait(50); await ready();
+      say('reset, expect 0 changed: ' + await step(() => $('reset').click()));
+      say('x + 10: ' + await step(() => set('s-x', 10)));
+      say('size 2: ' + await step(() => set('s-size', 2)));
+      say('undo size, expect as x + 10: ' + await step(() => $('undo').click()));
+      say('undo x, expect 0 changed: ' + await step(() => $('undo').click()));
+      say('presence 0: ' + await step(() => set('s-gate', 0)));
+      say('undo, expect 0 changed: ' + await step(() => $('undo').click()));
+      say('copy look of 5: ' + await step(() => { $('from').value = 5; $('from').dispatchEvent(new w.Event('change')); }));
+      say('undo, expect 0 changed: ' + await step(() => $('undo').click()));
+      say('background off: ' + await step(() => $('bg').click())); await step(() => $('bg').click());
+      $('gl').dispatchEvent(new w.KeyboardEvent('keydown', { key: 'PageUp' })); await wait(600); say('Page Up, z reads ' + $('o-z').textContent); await step(() => $('undo').click());
+    }
+    if (location.hash === '#3') {
+      await step(() => $('reset').click()); await step(() => $('none').click()); await step(() => $('p-3').click());
+      set('s-a0', 2); for (let i = 0; i < 100 && $('say').textContent.startsWith('Loading'); i++) await wait(100); await wait(800);
+      say('look 1 of particle 3 + 2 sd: ' + facts() + ' message "' + $('say').textContent + '", latent reads ' + $('o-a0').textContent);
+      say('look back to 0, expect 0 changed: ' + await step(() => set('s-a0', 0)));
+      say('cutoff .5: ' + await step(() => set('cut', .5))); await step(() => set('cut', .25));
+      await step(() => $('who').click()); await step(() => $('before').click()); say('left panel: ' + $('t1').textContent);
+      const c = $('gl'), r = c.getBoundingClientRect(); let hit = 0; c.setPointerCapture = () => {};
+      for (let i = 0; i < 4; i++) { const at = { clientX: r.left + r.width * (.65 + .05 * i), clientY: r.top + r.height * .55, pointerId: 1, bubbles: true }; c.dispatchEvent(new w.PointerEvent('pointerdown', at)); c.dispatchEvent(new w.PointerEvent('pointerup', at)); hit += /draws that voxel/.test($('say').textContent); }
+      say('clicks that found a voxel: ' + hit + ' of 4, last: ' + $('say').textContent);
+      $('task-cloth').click(); await wait(50); say('cloth: ' + await ready() + facts());
+      $('task-pusht').click(); await wait(50); say('push-t: ' + await ready() + facts());
+      for (const width of [1200, 720, 390, 360]) { f.style.width = width + 'px'; await wait(200); say('sideways overflow at ' + width + ': ' + (w.document.documentElement.scrollWidth - w.document.documentElement.clientWidth)); }
+    }
+    say('DONE');
+  } catch (e) { say('FAILED ' + e.stack); }
+})();
+</script>

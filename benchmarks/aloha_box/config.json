@@ -1,0 +1,33 @@
+{
+  "seed": 42,
+  "epochs": 2,
+  "warmup_epochs": 1,
+  "timing_warmup_steps": 5,
+  "batch_size": 4,
+  "loader_workers": 4,
+  "voxel_cache": "data/voxel_cache/box_rgb64_stride30",
+  "learning_rate": 0.00008,
+  "adam_betas": [0.9, 0.999],
+  "adam_eps": 0.00000001,
+  "weight_decay": 0.0,
+  "loss": {"beta_kl": 0.2, "beta_rec": 1.0, "kl_balance": 0.01, "beta_obj": 0.02, "recon_loss_type": "mse"},
+  "model": {
+    "cdim": 3,
+    "image_size": 64,
+    "normalize_rgb": false,
+    "patch_size": 8,
+    "n_kp_enc": 24,
+    "n_kp_prior": 64,
+    "learned_feature_dim": 4,
+    "learned_bg_feature_dim": 2,
+    "obj_res_from_fc": 4,
+    "obj_ch_mult_prior": [1, 4],
+    "obj_ch_mult": [1, 2, 4],
+    "bg_res_from_fc": 8,
+    "bg_ch_mult": [1, 1, 2, 4],
+    "use_resblock": false,
+    "num_res_blocks": 1,
+    "cnn_mid_blocks": false,
+    "timestep_horizon": 1
+  }
+}
