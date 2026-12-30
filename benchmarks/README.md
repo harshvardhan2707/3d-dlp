@@ -16,9 +16,9 @@ Each model adds something to the one it is based on. "Folder" is the name used i
 
 | Name | Folder | What it is |
 |---|---|---|
-| Original | `base_learned` (ALOHA), `base` (RLBench) | The released 3D-DLP model and loss. Particles can switch off |
+| Original | `base_learned` (ALOHA only) | The released 3D-DLP model and loss. Particles can switch off |
 | Original, all particles on | `base` (ALOHA) | The same, but no particle may switch off. This is not the released setup |
-| Separate occupancy | `voxel_learned` | Predicts "is this voxel filled" separately from its color. Color is only trained on filled voxels. `voxel` is the version with all particles kept on |
+| Separate occupancy | `voxel_learned` (ALOHA), `base` (RLBench, despite the name) | Predicts "is this voxel filled" separately from its color. Color is only trained on filled voxels. `voxel` is the version with all particles kept on |
 | Background kept at the table | `table` | Separate occupancy + the background may not see or draw anything above the table |
 | Sharp particle edges | `table_bounded` | Background kept at the table + a particle's opacity ends at the edge of its box |
 | True transparency | `honest` | Sharp particle edges + a faint particle is really drawn faint. The released code rescales it to full strength; the paper's formula does not |
@@ -35,7 +35,8 @@ larger released RLBench preset.
 
 - **ALOHA robot scenes**: all models above except `lift_low`, plus earlier loss and learning-rate variants
   (`base_bright`, `base_lr3`, `base_wide`, `voxel`, `voxel_render`, `voxel_particle`, `voxel_wide`, ...).
-- **RLBench**: Original, True transparency, and both "small objects count more" models, two seeds each.
+- **RLBench**: Separate occupancy, True transparency, and both "small objects count more" models, two seeds each.
+  The original model has no short RLBench run yet.
 
 Checks on the trained models, without more training: `edit.py` (move an object), `decomposition.py` (who holds what),
 `stability.py` and `tracking_report.py` (tracking), `speed.py` and `timing.py` (speed).
@@ -49,7 +50,8 @@ The original model and ours get the same network (23.1M parameters), frames, sta
 | MimicGen Stack D0 | 4,408 (40 demos; 5 + 5 held out) | 50 epochs = 6,850 updates, batch 32 | 3 seeds | 3 seeds |
 | GenericShapes | 32,000 scenes | 20 epochs = 40,000 updates, batch 16 | 2 seeds, one of them trained earlier | 1 seed |
 
-"Our model" is True transparency, with or without "small objects count more", depending on the short runs.
+"Our model" is "Small objects count more, tighter table": `--lift 5`, with `--margin 0 --level 0` on Stack and `--margin 1 --level 1`
+on GenericShapes, whose table surface is one voxel uneven.
 `long_eval.py` scores both models with the same script on held-out scenes with object labels.
 
 Differences from the paper: the Stack voxels come from our own rendering of the recorded simulator states
